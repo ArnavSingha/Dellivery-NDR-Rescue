@@ -8,9 +8,16 @@ export default function HomePage() {
       </h1>
       <p className="mt-3 text-slate-600">
         Multilingual COD delivery rescue platform with durable PostgreSQL
-        outbox, idempotent TMS adapter, PII masking, and operations console.
+        outbox, idempotent TMS adapter, PII masking, customer chat, and
+        operations console.
       </p>
-      <div className="mt-6 flex gap-3">
+      <div className="mt-6 flex flex-wrap gap-3">
+        <Link
+          href="/chat"
+          className="rounded-md bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-700"
+        >
+          Try Customer Chat (/chat)
+        </Link>
         <Link
           href="/ops"
           className="rounded-md bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700"

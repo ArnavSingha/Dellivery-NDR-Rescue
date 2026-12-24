@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { NdrReasonCode, PrismaClient } from "@prisma/client";
 import { ConversationOrchestrator } from "@/modules/conversation/orchestrator";
 import { ReminderService } from "@/modules/conversation/reminders";
+import { createConfiguredLlmProvider } from "@/modules/language/openai-llm-provider";
 import {
   decryptSecret,
   encryptSecret,
@@ -139,10 +140,12 @@ export class EvalService {
       workerId: config.workerId ?? "eval-api",
       reconciler: config.reconciler,
     });
+    const { provider } = createConfiguredLlmProvider();
     this.orchestrator = new ConversationOrchestrator({
       prisma: config.prisma,
       encryptionKey: config.encryptionKey,
       executor: this.executor,
+      llmProvider: provider,
       now: this.now,
     });
     this.reminders = new ReminderService(config.prisma, {

@@ -606,6 +606,29 @@ export class ConversationOrchestrator {
       );
     }
 
+    // ─── PRIORITY 1.5: Ambiguous Possible Opt-Out (suppress & escalate safely) ─
+    if (
+      classification.intent === "AMBIGUOUS" &&
+      classification.flags.possibleOptOut
+    ) {
+      await this.prisma.scheduledJob.updateMany({
+        where: { conversationId: conv.id, status: "PENDING" },
+        data: { status: "CANCELLED" },
+      });
+      await this.transitionState(conv.id, state.status, "HUMAN_HANDOFF", commonStatePatch);
+      await this.openHandoff({
+        conversationId: conv.id,
+        shipmentId: shipment.id,
+        reason: "CUSTOMER_REQUESTED_HUMAN",
+        priority: 1,
+        note: "Possible opt-out intent detected; autonomous messaging suppressed pending human review (not marked opted-out yet)",
+      });
+      return replyAndReturn(
+        STATIC_TEMPLATES.humanHandoff[activeLang],
+        "HUMAN_HANDOFF",
+      );
+    }
+
     // ─── PRIORITY 2: Abuse / Hostility (NO TMS write-back, NEVER /opt-out!) ──
     if (classification.intent === "ABUSE_CLOSE_POLITELY") {
       await this.transitionState(conv.id, state.status, "CLOSED", commonStatePatch);

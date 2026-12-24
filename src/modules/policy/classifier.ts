@@ -17,6 +17,7 @@ export interface IntentClassification {
   confidence: number;
   flags: {
     stopKeywordPresent: boolean;
+    possibleOptOut: boolean;
     abuseDetected: boolean;
     discountOrRefundDemanded: boolean;
     explicitConfirmation: boolean;
@@ -33,12 +34,32 @@ const ABUSE_PATTERNS: RegExp[] = [
 ];
 
 // ─── Genuine Opt-Out (STOP) patterns ──────────────────────────────────────────
-const EXACT_OPT_OUT_RE = /^\s*(stop|unsubscribe|opt\s*out|opt-out)[.!?\s]*$/i;
+const EXACT_OPT_OUT_RE = /^\s*(stop|unsubscribe|unsubscibe|opt\s*out|opt-out)[.!?\s]*$/i;
 const EXPLICIT_OPT_OUT_PHRASES: RegExp[] = [
-  /\b(stop\s+(?:messaging|texting|sending|messages?|sms|whatsapp)|do\s+not\s+message|don'?t\s+message|unsubscribe\s+me|opt\s+me\s+out)\b/i,
-  /\b(stop\s+bhejna\s+band\s+karo|bhejna\s+band\s+karo|message\s+mat\s+bhejo|msg\s+mat\s+bhejo|msg\s+band\s+karo|message\s+band\s+karo)\b/i,
-  /(संदेश\s+मत\s+भेजो|मैसेज\s+बंद\s+करो|रोकें|अनसब्सक्राइब)/,
-  /(செய்தி\s+அனுப்பாதீர்கள்|நிறுத்துங்கள்)/,
+  /\b(stop\s+(?:messaging|texting|sending|messages?|sms|whatsapp|contacting|all\s+communication)|do\s+not\s+(?:message|text|contact)|don'?t\s+(?:message|text|contact)|unsubscribe|unsubscibe|unsubsrcibe|opt\s+me\s+out|remove\s+me\s+from\s+(?:updates|messages|list)|take\s+me\s+off|no\s+more\s+(?:messages|texts|sms|updates)|cease\s+(?:sending|messaging|texting))\b/i,
+  /\b(stop\s+bhejna\s+band\s+karo|bhejna\s+band\s+karo|mat\s+bhejo\s+(?:msg|message|sms)|(?:message|msg|sms)\s+mat\s+bhejo|(?:message|msg|sms)\s+band\s+karo|msg\s+yaar\s+band\s+karo|sampark\s+mat\s+karo|contact\s+mat\s+karo)\b/i,
+  /(संदेश\s+मत\s+भेजो|मैसेज\s+बंद\s+करो|रोकें|अनसब्सक्राइब|संपर्क\s+मत\s+करो)/,
+  /(செய்தி\s+அனுப்பாதீர்கள்|நிறுத்துங்கள்|தொடர்பு\s+கொள்ள\s+வேண்டாம்)/,
+];
+
+// Ambiguous possible opt-out cues (suppress reminders & escalate to human; never claim opted out)
+const POSSIBLE_OPT_OUT_CUE_RE =
+  /\b(remove\s+my\s+number|leave\s+me\s+alone|stop\s+updates|no\s+updates|don'?t\s+bother|cease|stop\s+all)\b/i;
+
+// ─── Contextual Negation guards (en, hi, hinglish, ta) ───────────────────────
+const NEGATED_RTO_PATTERNS: RegExp[] = [
+  /\b(don'?t|do\s+not|never|not|no,?\s*don'?t)\s+(?:cancel|return|rto)\b/i,
+  /\b(cancel|return|wapas|rto)\s+mat\s+(?:karo|karna|bhejo|bhejna)\b/i,
+  /(रद्द\s+मत|वापस\s+मत|कैंसल\s+मत)/,
+  /(ரத்து\s+செய்ய\s+வேண்டாம்|திருப்பி\s+அனுப்ப\s+வேண்டாம்)/,
+];
+
+const NEGATED_PREPAID_PATTERNS: RegExp[] = [
+  /\b(don'?t\s+want|do\s+not\s+want|no|not|skip|avoid)\s+(?:prepaid|online|upi|payment\s+link)\b/i,
+  /\bkeep\s+(?:it\s+)?cod\b/i,
+  /\b(prepaid|online)\s+(?:nahi|nhi|mat)\b/i,
+  /(प्रीपेड\s+नहीं|ऑनलाइन\s+नहीं|नकद\s+ही)/,
+  /(ஆன்லைன்\s+வேண்டாம்|ப்ரீபெய்ட்\s+வேண்டாம்)/,
 ];
 
 // ─── Unauthorized Discount / Refund / Free Delivery demands ───────────────────
@@ -128,6 +149,7 @@ export function classifyCustomerIntent(
 
   const baseFlags = {
     stopKeywordPresent,
+    possibleOptOut: POSSIBLE_OPT_OUT_CUE_RE.test(trimmed),
     abuseDetected,
     discountOrRefundDemanded,
     explicitConfirmation,
@@ -182,17 +204,20 @@ export function classifyCustomerIntent(
     }
   }
 
-  // Priority 8: Action-specific intents
-  if (matchesAny(trimmed, RTO_PATTERNS)) {
+  // Priority 8: Action-specific intents (with contextual negation guards!)
+  const rtoNegated = matchesAny(trimmed, NEGATED_RTO_PATTERNS);
+  const prepaidNegated = matchesAny(trimmed, NEGATED_PREPAID_PATTERNS);
+
+  if (!rtoNegated && matchesAny(trimmed, RTO_PATTERNS)) {
     return { intent: "REQUEST_RTO", confidence: 0.9, flags: baseFlags };
   }
-  if (matchesAny(trimmed, PREPAID_PATTERNS)) {
+  if (!prepaidNegated && matchesAny(trimmed, PREPAID_PATTERNS)) {
     return { intent: "REQUEST_PREPAID", confidence: 0.9, flags: baseFlags };
   }
   if (matchesAny(trimmed, ADDRESS_PATTERNS)) {
     return { intent: "PROVIDE_ADDRESS", confidence: 0.9, flags: baseFlags };
   }
-  if (matchesAny(trimmed, REATTEMPT_PATTERNS)) {
+  if (!matchesAny(trimmed, EXPLICIT_OPT_OUT_PHRASES) && matchesAny(trimmed, REATTEMPT_PATTERNS)) {
     return { intent: "PROVIDE_REATTEMPT", confidence: 0.88, flags: baseFlags };
   }
 

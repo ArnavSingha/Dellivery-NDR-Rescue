@@ -84,7 +84,9 @@ describe("Day 3: Full 300-Conversation End-to-End Replay Harness (DB + Executor 
   it("replays all 300 sample conversations through EvalService and reports full metrics", async () => {
     const convPath = path.join(PILOT_DIR, "sample_conversations.jsonl");
     if (!PILOT_DIR || !fs.existsSync(convPath)) {
-      return;
+      throw new Error(
+        `300-conversation replay BLOCKED: PILOT_DATA_DIR/sample_conversations.jsonl not found (PILOT_DATA_DIR=${PILOT_DIR || "<unset>"}). Never silently pass this evaluation.`,
+      );
     }
 
     const rows = fs
