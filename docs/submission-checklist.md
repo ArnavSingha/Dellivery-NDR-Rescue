@@ -27,7 +27,8 @@
 - [x] Live TMS sandbox smoke test across all 5 write endpoints + idempotency replay
 - [x] Playwright browser E2E suite installed & configured (`tests/e2e/ops-desk.spec.ts`)
 - [x] Docs complete: `architecture.md`, `database-design.md`, `conversation-state-machine.md`, `tms-reliability.md`, `security-design.md`, `security-audit.md`, `demo-script.md`, `deployment.md`, `final-evaluation.md`
-- [x] Git initialized & clean initial commit created (no remote push until user creates/links GitHub repo)
+- [x] Dedicated fail-loud evaluation command added: `npm run test:eval:300` (fails explicitly if `PILOT_DATA_DIR/sample_conversations.jsonl` is unavailable or <300 rows)
+- [x] Local Git commit created on `main` (no remote push performed)
 
 ## User Actions Required for Public Launch
 - [ ] Create public GitHub repository, add remote (`git remote add origin <url>`), and push `main`.
