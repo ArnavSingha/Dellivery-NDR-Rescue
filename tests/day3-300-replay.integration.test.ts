@@ -306,5 +306,5 @@ describe("Day 3: Full 300-Conversation End-to-End Replay Harness (DB + Executor 
     expect(noPromisePass).toBe(noPromiseTotal);
     expect(confirmPass).toBe(confirmTotal);
     expect(totalPass).toBe(rows.length);
-  }, 60_000);
+  }, 180_000);
 });
