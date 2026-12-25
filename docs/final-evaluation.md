@@ -43,8 +43,12 @@ Tested live against `https://d2fx6o52qv8n2b.cloudfront.net/` with an isolated sa
 - **Security headers:** `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy`.
 - **Webhook ingress (`POST /api/webhooks/tms`):** safely deferred at `501` until TMS documents HMAC signing & replay protection.
 
-## 4. Known Limitations & Unverified Items
-- **Playwright browser E2E tests:** `@playwright/test` is **not** installed in this environment (not run).
-- **Public GitHub repository & live cloud deployment:** No Git remote or hosting provider credentials are configured in this environment.
-- **TMS webhook signing:** Undocumented by mock TMS; polling is active as primary ingestion.
+## 4. Live Groq LLM Verification (PASS)
+Tested live against Groq OpenAI-compatible endpoint (`https://api.groq.com/openai/v1`, model `openai/gpt-oss-20b`) with synthetic PII redacted **before** invocation (`piiSentToProvider: false`):
+- **Unfamiliar Hinglish:** `HTTP 200` → `intentHint: "REATTEMPT"`, `detectedLanguage: "hinglish"`, `confidence: 0.95` (`262` in / `481` out tokens).
+- **Tamil–English Mix:** `HTTP 200` → `intentHint: "REATTEMPT"`, `detectedLanguage: "ta"`, `confidence: 0.9` (`261` in / `660` out tokens).
+
+## 5. Known Limitations & Unverified Items
+- **Public GitHub repository & live cloud deployment:** Local Git repo is clean on `main`; awaiting your public remote URL & hosting credentials.
+- **TMS webhook signing:** Undocumented by mock TMS; polling is active as primary ingestion (`POST /api/webhooks/tms` returns `501`).
 - **SSO / RBAC operator accounts:** Currently backed by server-side `OPS_API_KEY` + signed HttpOnly session cookie; multi-user SSO is scoped post-pilot.
