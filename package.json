@@ -6,6 +6,7 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
+    "worker:start": "tsx src/worker/index.ts",
     "lint": "next lint",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
@@ -27,6 +28,7 @@
     "react-dom": "^19.0.0",
     "recharts": "^3.11.3",
     "tailwind-merge": "^3.1.0",
+    "tsx": "^4.23.16",
     "zod": "^3.24.2"
   },
   "devDependencies": {
