@@ -31,6 +31,33 @@ export interface LlmInterpretationResult {
   estimatedCostInr: number;
 }
 
+export interface LlmTurnExtractionRequest {
+  maskedCustomerText: string;
+  reasonCode: string;
+  language: string;
+  currentStatus: string;
+  savedDateIst?: string;
+  savedSlot?: string;
+  savedPincode?: string;
+  hasLine1?: boolean;
+  hasLandmark?: boolean;
+  todayIst: string;
+}
+
+export interface LlmTurnExtractionResult {
+  intentHint?: string;
+  detectedLanguage?: "en" | "hi" | "hinglish" | "ta";
+  dateIst?: string;
+  slot?: "morning" | "afternoon" | "evening";
+  line1?: string;
+  landmark?: string;
+  pincode?: string;
+  confidence?: number;
+  tokensIn: number;
+  tokensOut: number;
+  estimatedCostInr: number;
+}
+
 export interface LlmReplyHistoryTurn {
   role: "customer" | "agent";
   maskedText: string;
@@ -70,6 +97,7 @@ export interface LlmReplyDraftResult {
  */
 export interface LlmProvider {
   interpret(request: LlmInterpretationRequest): Promise<LlmInterpretationResult>;
+  extractTurn?(request: LlmTurnExtractionRequest): Promise<LlmTurnExtractionResult>;
   composeReply?(request: LlmReplyDraftRequest): Promise<LlmReplyDraftResult>;
 }
 
@@ -103,6 +131,31 @@ export async function callLlmSafely(
     reasonCode: meta.reasonCode,
     language: meta.language,
   });
+}
+
+/**
+ * Mandatory PII-safe wrapper around any LlmProvider structured extraction call.
+ * Returns untrusted field proposals that MUST pass deterministic code validation.
+ * Fails closed: if redaction throws PiiRedactionError, the LLM is NEVER called.
+ */
+export async function extractTurnSafely(
+  provider: LlmProvider,
+  rawText: string,
+  piiContext: KnownPiiContext,
+  meta: Omit<LlmTurnExtractionRequest, "maskedCustomerText">,
+): Promise<LlmTurnExtractionResult> {
+  if (!provider.extractTurn) {
+    return { tokensIn: 0, tokensOut: 0, estimatedCostInr: 0 };
+  }
+  const { maskedText } = redactPiiForLlm(rawText, piiContext);
+  try {
+    return await provider.extractTurn({
+      maskedCustomerText: maskedText,
+      ...meta,
+    });
+  } catch {
+    return { tokensIn: 0, tokensOut: 0, estimatedCostInr: 0 };
+  }
 }
 
 const POSITIVE_PROMISE_RE =

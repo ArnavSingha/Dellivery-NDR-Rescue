@@ -6,8 +6,31 @@ import {
   type LlmProvider,
   type LlmReplyDraftRequest,
   type LlmReplyDraftResult,
+  type LlmTurnExtractionRequest,
+  type LlmTurnExtractionResult,
   NullLlmProvider,
 } from "./llm-provider";
+
+export const llmTurnExtractionSchema = z.object({
+  intentHint: z
+    .enum([
+      "REATTEMPT",
+      "ADDRESS_UPDATE",
+      "PREPAID",
+      "RTO",
+      "HUMAN_REQUEST",
+      "OFF_TOPIC_REDIRECT",
+      "AMBIGUOUS",
+    ])
+    .optional(),
+  detectedLanguage: z.enum(["en", "hi", "hinglish", "ta"]).optional(),
+  dateIst: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  slot: z.enum(["morning", "afternoon", "evening"]).optional(),
+  line1: z.string().min(1).max(160).optional(),
+  landmark: z.string().min(1).max(160).optional(),
+  pincode: z.string().regex(/^\d{5,6}$/).optional(),
+  confidence: z.number().min(0).max(1).optional(),
+});
 
 export const llmStructuredOutputSchema = z.object({
   intentHint: z
@@ -62,6 +85,14 @@ const STYLE_EXAMPLES: Record<"en" | "hi" | "hinglish" | "ta", string> = {
   hinglish: 'Example tone: "Done! 2026-12-27 shaam ko delivery schedule karein? Confirm karne ke liye Haan bol dijiye."',
   ta: 'Example tone: "புரிந்தது! 2026-12-27 மாலை டெலிவரி செய்யலாமா? உறுதிப்படுத்த ஆம் என அனுப்பவும்."',
 };
+
+const TURN_EXTRACTION_SYSTEM_PROMPT = [
+  "You extract structured delivery rescue entities from a PII-masked customer message (EN/HI/Hinglish/Tamil).",
+  "Use todayIst to resolve relative dates like 'monday', 'kal', 'parso', or typos.",
+  "Your output is an UNTRUSTED proposal validated by code — never invent values not implied by maskedCustomerText.",
+  "Return strictly JSON (omit unknown fields):",
+  '{"intentHint":"REATTEMPT|ADDRESS_UPDATE|PREPAID|RTO|HUMAN_REQUEST|OFF_TOPIC_REDIRECT|AMBIGUOUS","detectedLanguage":"en|hi|hinglish|ta","dateIst":"YYYY-MM-DD","slot":"morning|afternoon|evening","line1":"house/flat no","landmark":"nearby landmark","pincode":"digits","confidence":0.0}',
+].join(" ");
 
 const REPLY_COMPOSER_SYSTEM_PROMPT = [
   "You write short, warm, human WhatsApp support messages for an Indian D2C delivery rescue team.",
@@ -241,6 +272,72 @@ export class OpenAiCompatibleLlmProvider implements LlmProvider {
     }
 
     return { tokensIn: 0, tokensOut: 0, estimatedCostInr: 0 };
+  }
+
+  async extractTurn(
+    request: LlmTurnExtractionRequest,
+  ): Promise<LlmTurnExtractionResult> {
+    const url = `${this.baseUrl}/chat/completions`;
+    const body = JSON.stringify({
+      model: this.model,
+      temperature: 0,
+      response_format: { type: "json_object" },
+      max_tokens: 350,
+      ...this.reasoningEffortPatch,
+      messages: [
+        { role: "system", content: TURN_EXTRACTION_SYSTEM_PROMPT },
+        { role: "user", content: JSON.stringify(request) },
+      ],
+    });
+
+    const controller = new AbortController();
+    const timer = setTimeout(
+      () => controller.abort(),
+      Math.min(this.timeoutMs, 4_500),
+    );
+    try {
+      const res = await this.fetchFn(url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${this.apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body,
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        logger.warn("llm.extractor.http_error", {
+          status: res.status,
+          model: this.model,
+        });
+        return { tokensIn: 0, tokensOut: 0, estimatedCostInr: 0 };
+      }
+      const json = (await res.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+        usage?: { prompt_tokens?: number; completion_tokens?: number };
+      };
+      const tokensIn = json.usage?.prompt_tokens ?? 0;
+      const tokensOut = json.usage?.completion_tokens ?? 0;
+      const estimatedCostInr = this.estimateCostInr(tokensIn, tokensOut);
+      const rawContent = json.choices?.[0]?.message?.content ?? "{}";
+      const parsed: unknown = JSON.parse(rawContent);
+      const validated = llmTurnExtractionSchema.safeParse(parsed);
+      if (!validated.success) {
+        logger.warn("llm.extractor.invalid_schema", { model: this.model });
+        return { tokensIn, tokensOut, estimatedCostInr };
+      }
+      return {
+        ...validated.data,
+        tokensIn,
+        tokensOut,
+        estimatedCostInr,
+      };
+    } catch (err) {
+      logger.warn("llm.extractor.transport_error", { model: this.model, err });
+      return { tokensIn: 0, tokensOut: 0, estimatedCostInr: 0 };
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async composeReply(

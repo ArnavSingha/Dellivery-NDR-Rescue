@@ -10,6 +10,7 @@ import type {
   TmsOperationType,
 } from "@prisma/client";
 import {
+  formatIstDate,
   getNextValidReattemptDates,
   validateReattemptDateAndSlot,
 } from "@/lib/time";
@@ -20,6 +21,7 @@ import {
 import {
   callLlmSafely,
   composeReplySafely,
+  extractTurnSafely,
   type LlmProvider,
   NullLlmProvider,
   type ReplyStage,
@@ -27,6 +29,7 @@ import {
 import {
   LocalPlaybookRetriever,
   type PlaybookRetriever,
+  resolveBrandTone,
 } from "@/modules/language/playbook-retriever";
 import {
   buildConfirmationPrompt,
@@ -147,26 +150,6 @@ function endpointForOp(awb: string, op: TmsOperationType): string {
     case "OPT_OUT":
       return `/v1/shipments/${encoded}/opt-out`;
   }
-}
-
-const BRAND_TONE_PRESETS: Record<string, string> = {
-  "the souled store": "friendly, upbeat, concise WhatsApp",
-  boat: "friendly, energetic, concise WhatsApp",
-  snitch: "friendly, modern, concise WhatsApp",
-  bewakoof: "warm, casual, polite WhatsApp",
-  wakefit: "calm, reassuring, concise WhatsApp",
-  "lenskart lite": "clear, polite, reassuring WhatsApp",
-  "bombay shaving co": "sharp, polite, concise WhatsApp",
-  "sugar cosmetics": "warm, polite, concise WhatsApp",
-  plum: "warm, friendly, concise WhatsApp",
-  mamaearth: "warm, caring, concise WhatsApp",
-};
-
-function resolveBrandTone(brandName: string): string {
-  return (
-    BRAND_TONE_PRESETS[brandName.trim().toLowerCase()] ??
-    "warm, concise, human WhatsApp"
-  );
 }
 
 export class ConversationOrchestrator {
@@ -1216,8 +1199,39 @@ export class ConversationOrchestrator {
           : {};
 
       const extracted = extractAddressFields(text);
-      const mergedLine1 = extracted.line1 || prevAddr.line1 || null;
-      const mergedLandmark = extracted.landmark || prevAddr.landmark || null;
+      let mergedLine1 = extracted.line1 || prevAddr.line1 || null;
+      let mergedLandmark = extracted.landmark || prevAddr.landmark || null;
+      let llmPincodeProposal: string | undefined;
+
+      // Untrusted structured LLM fallback when regexes miss house/landmark/pincode (e.g. typos like "huse number 007").
+      if (
+        this.llmProvider.extractTurn &&
+        (!mergedLine1 || !mergedLandmark || (!extracted.pincode && !prevAddr.pincode))
+      ) {
+        const llmExtract = await extractTurnSafely(
+          this.llmProvider,
+          text,
+          {
+            addressLine1: prevAddr.line1,
+            landmark: prevAddr.landmark,
+          },
+          {
+            reasonCode,
+            language: activeLang,
+            currentStatus: status,
+            savedPincode: prevAddr.pincode || undefined,
+            hasLine1: Boolean(mergedLine1),
+            hasLandmark: Boolean(mergedLandmark),
+            todayIst: formatIstDate(currentNow),
+          },
+        );
+        if (!mergedLine1 && llmExtract.line1) mergedLine1 = llmExtract.line1;
+        if (!mergedLandmark && llmExtract.landmark)
+          mergedLandmark = llmExtract.landmark;
+        if (!extracted.pincode && llmExtract.pincode)
+          llmPincodeProposal = llmExtract.pincode;
+      }
+
       const previousAddrMissingRepeat =
         status === "COLLECTING_DETAILS" &&
         ((!extracted.line1 && !prevAddr.line1) ||
@@ -1249,7 +1263,8 @@ export class ConversationOrchestrator {
         );
       }
 
-      const candidatePin = extracted.pincode || prevAddr.pincode || null;
+      const candidatePin =
+        extracted.pincode || llmPincodeProposal || prevAddr.pincode || null;
       if (!candidatePin) {
         await this.transitionState(conversationId, status, "COLLECTING_DETAILS", {
           ...commonStatePatch,
@@ -1404,9 +1419,28 @@ export class ConversationOrchestrator {
     });
     const extractedDate = extractTargetDateIst(text, currentNow);
     const extractedSlot: DeliverySlot | null = extractDeliverySlot(text);
-    const targetDate = extractedDate ?? savedState?.proposedDateIst ?? null;
-    const targetSlot: DeliverySlot | null =
+    let targetDate = extractedDate ?? savedState?.proposedDateIst ?? null;
+    let targetSlot: DeliverySlot | null =
       extractedSlot ?? savedState?.proposedSlot ?? null;
+
+    // Untrusted structured LLM fallback when regexes miss a relative/typo date or slot.
+    if (this.llmProvider.extractTurn && (!targetDate || !targetSlot)) {
+      const llmExtract = await extractTurnSafely(
+        this.llmProvider,
+        text,
+        {},
+        {
+          reasonCode,
+          language: activeLang,
+          currentStatus: status,
+          savedDateIst: targetDate ?? undefined,
+          savedSlot: targetSlot ?? undefined,
+          todayIst: formatIstDate(currentNow),
+        },
+      );
+      if (!targetDate && llmExtract.dateIst) targetDate = llmExtract.dateIst;
+      if (!targetSlot && llmExtract.slot) targetSlot = llmExtract.slot;
+    }
 
     if (!targetDate || !targetSlot) {
       await this.transitionState(conversationId, status, "COLLECTING_DETAILS", {

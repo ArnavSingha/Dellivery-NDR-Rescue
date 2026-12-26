@@ -223,6 +223,27 @@ const CATALOG: CatalogEntry[] = [
   },
 ];
 
+export const BRAND_TONE_PRESETS: Record<string, string> = {
+  "the souled store": "friendly, upbeat, concise WhatsApp",
+  boat: "friendly, energetic, concise WhatsApp",
+  snitch: "friendly, modern, concise WhatsApp",
+  bewakoof: "warm, casual, polite WhatsApp",
+  wakefit: "calm, reassuring, concise WhatsApp",
+  "lenskart lite": "clear, polite, reassuring WhatsApp",
+  "bombay shaving co": "sharp, polite, concise WhatsApp",
+  "sugar cosmetics": "warm, polite, concise WhatsApp",
+  plum: "warm, friendly, concise WhatsApp",
+  mamaearth: "warm, caring, concise WhatsApp",
+};
+
+/** Single source of truth for per-brand conversational tone until DB `tone` column is added. */
+export function resolveBrandTone(brandName: string): string {
+  return (
+    BRAND_TONE_PRESETS[brandName.trim().toLowerCase()] ??
+    "warm, concise, human WhatsApp"
+  );
+}
+
 export class LocalPlaybookRetriever implements PlaybookRetriever {
   async retrieve(query: PlaybookQuery): Promise<PlaybookSnippet[]> {
     const brandKey = query.brandName.trim().toLowerCase();
