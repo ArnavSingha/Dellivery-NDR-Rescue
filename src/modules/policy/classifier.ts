@@ -100,7 +100,7 @@ const EXPLICIT_CONFIRM_NO_PATTERNS: RegExp[] = [
 
 // ─── RTO / Refusal / Cancel patterns ──────────────────────────────────────────
 const RTO_PATTERNS: RegExp[] = [
-  /\b(never\s+ordered|didn'?t\s+order|did\s+not\s+order|don'?t\s+want\s+it|return\s+it|cancel\s+it|cancel\s+order|mark\s+rto|return\s+order)\b/i,
+  /\b(never\s+ordered|didn'?t\s+order|did\s+not\s+order|don'?t\s+want\s+it|return\s+(?:it|the\s+order|my\s+order|order|to\s+origin)|cancel\s+(?:it|the\s+order|my\s+order|order|and\s+return)|mark\s+rto)\b/i,
   /\b(order\s+hi\s+nahi\s+kiya|maine\s+order.*nahi\s+kiya|nahi\s+chahiye|wapas\s+le\s+jao|wapas\s+bhej|cancel\s+karo|rto\s+karo)\b/i,
   /(ऑर्डर\s+नहीं\s+किया|रद्द\s+कीजिए|अब\s+नहीं\s+चाहिए|वापस\s+ले\s+जाइए|वापस\s+भेज)/,
   /(ஆர்டர்\s+செய்யவில்லை|ரத்து\s+செய்யுங்கள்|இனி\s+வேண்டாம்|திருப்பி\s+அனுப்புங்கள்)/,

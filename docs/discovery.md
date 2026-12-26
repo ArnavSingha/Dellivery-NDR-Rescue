@@ -31,7 +31,7 @@
 | `CUSTOMER_REFUSED` | 266 | 13.30% | 121 / 145 |
 | `COD_NOT_READY` | 245 | 12.25% | 118 / 127 |
 
-- **Language gap:** `customer.preferred_language` is `hi` (675, 33.8%), **`null` (613, 30.7%)**, `en` (452, 22.6%), `ta` (260, 13.0%) — `"hinglish"` never appears in TMS records despite representing **88/300 (29.3%)** of sample conversations.
+- **Language gap:** `customer.preferred_language` is `hi` (675, 33.75%), **`null` (613, 30.65%)**, `en` (452, 22.60%), `ta` (260, 13.00%) — `"hinglish"` never appears in TMS records despite representing **88/300 (29.33%)** of sample conversations.
 - **Order profile:** 100% COD (₹199–₹1,649, median ₹899), 10 D2C brands, 10 cities, 1 SKU/order.
 
 ## 5. Success Metrics (4-Week Pilot)
