@@ -108,12 +108,6 @@ export class ReminderService {
 
     const lang = conv.state.detectedLanguage;
     const reminderText = STATIC_TEMPLATES.reminder[lang];
-    const lastMsg = await this.prisma.message.findFirst({
-      where: { conversationId },
-      orderBy: { sequenceNo: "desc" },
-      select: { sequenceNo: true },
-    });
-    const sequenceNo = (lastMsg?.sequenceNo ?? 0) + 1;
     const contentEnc = serializeEnvelope(
       encryptSecret(reminderText, this.encryptionKey),
     );
@@ -121,8 +115,26 @@ export class ReminderService {
       now.getTime() + this.escalationDelayMinutes * 60_000,
     );
 
-    await this.prisma.$transaction([
-      this.prisma.message.create({
+    const sent = await this.prisma.$transaction(async (tx) => {
+      // Serialize reminder insertion against concurrent customer/agent turns on the same conversation.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${conversationId}))`;
+
+      const freshState = await tx.conversationState.findUnique({
+        where: { conversationId },
+        select: { reminderSentCount: true },
+      });
+      if (!freshState || freshState.reminderSentCount >= 1) {
+        return false;
+      }
+
+      const lastMsg = await tx.message.findFirst({
+        where: { conversationId },
+        orderBy: { sequenceNo: "desc" },
+        select: { sequenceNo: true },
+      });
+      const sequenceNo = (lastMsg?.sequenceNo ?? 0) + 1;
+
+      await tx.message.create({
         data: {
           conversationId,
           sequenceNo,
@@ -134,15 +146,15 @@ export class ReminderService {
           intent: "NO_REPLY_REMINDER",
           estimatedCostInr: this.messagingUnitCostInr,
         },
-      }),
-      this.prisma.conversation.update({
+      });
+      await tx.conversation.update({
         where: { id: conversationId },
         data: {
           messagingCostInr: { increment: this.messagingUnitCostInr },
           totalCostInr: { increment: this.messagingUnitCostInr },
         },
-      }),
-      this.prisma.conversationState.update({
+      });
+      await tx.conversationState.update({
         where: { conversationId },
         data: {
           reminderSentCount: 1,
@@ -150,16 +162,16 @@ export class ReminderService {
           lastAgentMessageAt: now,
           version: { increment: 1 },
         },
-      }),
-      this.prisma.scheduledJob.updateMany({
+      });
+      await tx.scheduledJob.updateMany({
         where: {
           conversationId,
           jobType: "SEND_NO_REPLY_REMINDER",
           status: "PENDING",
         },
         data: { status: "COMPLETED", completedAt: now },
-      }),
-      this.prisma.scheduledJob.upsert({
+      });
+      await tx.scheduledJob.upsert({
         where: { dedupeKey: `escalate:${conversationId}` },
         create: {
           jobType: "ESCALATE_NO_REPLY",
@@ -170,9 +182,13 @@ export class ReminderService {
           maxAttempts: 2,
         },
         update: {},
-      }),
-    ]);
+      });
+      return true;
+    });
 
+    if (!sent) {
+      return { sent: false, reason: "ALREADY_SENT" };
+    }
     return { sent: true, reason: "SENT", reminderText };
   }
 
