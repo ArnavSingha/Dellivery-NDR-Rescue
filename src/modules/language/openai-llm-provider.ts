@@ -281,7 +281,7 @@ export class OpenAiCompatibleLlmProvider implements LlmProvider {
     const controller = new AbortController();
     const timer = setTimeout(
       () => controller.abort(),
-      Math.min(this.timeoutMs, 6_000),
+      Math.min(this.timeoutMs, 4_500),
     );
     try {
       const res = await this.fetchFn(url, {

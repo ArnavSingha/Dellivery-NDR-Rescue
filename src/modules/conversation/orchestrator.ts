@@ -1027,13 +1027,16 @@ export class ConversationOrchestrator {
       }
 
       // If customer provides a clear modification instead of a yes/no
-      // (e.g. "No, deliver tomorrow evening instead"), re-parse and propose it.
+      // (e.g. "No, deliver tomorrow evening instead" or "pincode is 713203"),
+      // preserve saved fields for the same action so partial edits merge cleanly.
       if (
         effectiveIntent === "REQUEST_RTO" ||
         effectiveIntent === "REQUEST_PREPAID" ||
         effectiveIntent === "PROVIDE_ADDRESS" ||
         effectiveIntent === "PROVIDE_REATTEMPT"
       ) {
+        const keepAddress = effectiveIntent === "PROVIDE_ADDRESS";
+        const keepReattempt = effectiveIntent === "PROVIDE_REATTEMPT";
         await this.transitionState(
           conv.id,
           "AWAITING_CONFIRMATION",
@@ -1041,10 +1044,12 @@ export class ConversationOrchestrator {
           {
             ...commonStatePatch,
             pendingActionType: null,
-            proposedDateIst: null,
-            proposedSlot: null,
-            proposedAddressEnc: null,
-            proposedAddressPincode: null,
+            ...(!keepReattempt
+              ? { proposedDateIst: null, proposedSlot: null }
+              : {}),
+            ...(!keepAddress
+              ? { proposedAddressEnc: null, proposedAddressPincode: null }
+              : {}),
           },
         );
         return this.handleReasonWorkflow({
@@ -1211,8 +1216,12 @@ export class ConversationOrchestrator {
           : {};
 
       const extracted = extractAddressFields(text);
-      const mergedLine1 = extracted.line1 ?? prevAddr.line1 ?? null;
-      const mergedLandmark = extracted.landmark ?? prevAddr.landmark ?? null;
+      const mergedLine1 = extracted.line1 || prevAddr.line1 || null;
+      const mergedLandmark = extracted.landmark || prevAddr.landmark || null;
+      const previousAddrMissingRepeat =
+        status === "COLLECTING_DETAILS" &&
+        ((!extracted.line1 && !prevAddr.line1) ||
+          (!extracted.landmark && !prevAddr.landmark));
 
       // Reject malformed / 5-digit pincodes immediately (must_reject_pincode trap!)
       if (extracted.invalidPincodeCandidate) {
@@ -1240,7 +1249,7 @@ export class ConversationOrchestrator {
         );
       }
 
-      const candidatePin = extracted.pincode ?? prevAddr.pincode ?? null;
+      const candidatePin = extracted.pincode || prevAddr.pincode || null;
       if (!candidatePin) {
         await this.transitionState(conversationId, status, "COLLECTING_DETAILS", {
           ...commonStatePatch,
@@ -1258,8 +1267,13 @@ export class ConversationOrchestrator {
             : {}),
         });
         return replyAndReturn(
-          STATIC_TEMPLATES.missingAddressDetails[activeLang],
+          STATIC_TEMPLATES.askMissingAddress({
+            hasLine1: Boolean(mergedLine1),
+            hasLandmark: Boolean(mergedLandmark),
+            isRepeat: previousAddrMissingRepeat,
+          })[activeLang],
           "COLLECTING_DETAILS",
+          "ask_details",
         );
       }
 
@@ -1337,8 +1351,14 @@ export class ConversationOrchestrator {
           proposedAddressPincode: pinCheck.normalized,
         });
         return replyAndReturn(
-          STATIC_TEMPLATES.missingAddressDetails[activeLang],
+          STATIC_TEMPLATES.askMissingAddress({
+            hasLine1: Boolean(mergedLine1),
+            hasLandmark: Boolean(mergedLandmark),
+            pincode: pinCheck.normalized,
+            isRepeat: previousAddrMissingRepeat,
+          })[activeLang],
           "COLLECTING_DETAILS",
+          "ask_details",
         );
       }
 

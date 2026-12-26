@@ -181,6 +181,32 @@ export const STATIC_TEMPLATES = {
     hinglish: "Address update karne ke liye house/flat no., landmark aur 6-digit pincode share kar dijiye.",
     ta: "முகவரியை புதுப்பிக்க வீட்டு எண், அருகிலுள்ள அடையாளம் மற்றும் 6 இலக்க பின்கோடை அனுப்பவும்.",
   },
+  askMissingAddress: (params: {
+    hasLine1: boolean;
+    hasLandmark: boolean;
+    pincode?: string;
+    isRepeat?: boolean;
+  }): Record<LanguageCode, string> => {
+    const missing: string[] = [];
+    if (!params.hasLine1) missing.push("house/flat number");
+    if (!params.hasLandmark) missing.push("nearby landmark");
+    if (!params.pincode) missing.push("6-digit pincode");
+    const missingEn = missing.join(" and ") || "complete address";
+    const savedNote = params.pincode ? ` (got pincode ${params.pincode})` : "";
+    const exampleEn = params.isRepeat
+      ? !params.hasLine1
+        ? " For example: 'Flat 4B' or 'House 12'."
+        : !params.hasLandmark
+          ? " For example: 'Near Metro Gate 2'."
+          : " For example: '560038'."
+      : "";
+    return {
+      en: `Still just need your ${missingEn}${savedNote}.${exampleEn}`,
+      hi: `बस आपका ${!params.hasLine1 ? "मकान/फ्लैट नंबर" : !params.hasLandmark ? "नजदीकी लैंडमार्क" : "6 अंकों का पिनकोड"} चाहिए${savedNote}।`,
+      hinglish: `Bas aapka ${missingEn} aur chahiye${savedNote}.${exampleEn}`,
+      ta: `தயவுசெய்து உங்கள் ${!params.hasLine1 ? "வீட்டு/பிளாட் எண்" : !params.hasLandmark ? "அருகிலுள்ள அடையாளம்" : "6 இலக்க பின்கோடு"} மட்டும் அனுப்பவும்${savedNote}.`,
+    };
+  },
   invalidDate: (reason: string, suggestedDates: string[]): Record<LanguageCode, string> => {
     const opts = suggestedDates.join(", ");
     return {
