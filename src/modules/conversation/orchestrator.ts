@@ -23,6 +23,7 @@ import {
   composeReplySafely,
   extractTurnSafely,
   type LlmProvider,
+  type LlmTurnExtractionResult,
   NullLlmProvider,
   type ReplyStage,
 } from "@/modules/language/llm-provider";
@@ -178,6 +179,20 @@ export class ConversationOrchestrator {
 
   private decryptText(serialized: string): string {
     return decryptSecret(deserializeEnvelope(serialized), this.encryptionKey);
+  }
+
+  private async recordLlmCost(
+    conversationId: string,
+    costInr: number,
+  ): Promise<void> {
+    if (costInr <= 0) return;
+    await this.prisma.conversation.update({
+      where: { id: conversationId },
+      data: {
+        llmCostInr: { increment: costInr },
+        totalCostInr: { increment: costInr },
+      },
+    });
   }
 
   private async getBrandPolicy(brandId: string): Promise<BrandPolicyFlags> {
@@ -525,34 +540,71 @@ export class ConversationOrchestrator {
     let effectiveIntent: string = classification.intent;
     let llmSuggestedClarification: string | undefined;
     let llmActiveLang: LanguageCode = activeLang;
+    let preExtracted: LlmTurnExtractionResult | undefined;
     if (classification.intent === "AMBIGUOUS") {
-      const llmRes = await callLlmSafely(
-        this.llmProvider,
-        masked,
-        piiContext,
-        { reasonCode: ndr.reasonCode, language: activeLang },
-      );
-      llmTokensIn = llmRes.tokensIn;
-      llmTokensOut = llmRes.tokensOut;
-      llmCostInr = llmRes.estimatedCostInr;
-      // Honor LLM language tie-break only when deterministic confidence is low.
-      if (
-        langDet.confidence < 0.65 &&
-        llmRes.detectedLanguage &&
-        (llmRes.confidence ?? 0) >= 0.7
-      ) {
-        llmActiveLang = llmRes.detectedLanguage;
-      }
-      if (llmRes.suggestedClarification?.trim()) {
-        llmSuggestedClarification = llmRes.suggestedClarification.trim();
-      }
-      // Only use non-safety routing hints; never override deterministic safety/confirmation gates
-      if (
-        !classification.flags.possibleOptOut &&
-        llmRes.intentHint &&
-        LLM_ROUTABLE_INTENTS.has(llmRes.intentHint)
-      ) {
-        effectiveIntent = llmRes.intentHint;
+      if (this.llmProvider.extractTurn) {
+        // Single NLU call returning intent, language, AND structured entities (avoids double LLM call).
+        const ext = await extractTurnSafely(
+          this.llmProvider,
+          masked,
+          piiContext,
+          {
+            reasonCode: ndr.reasonCode,
+            language: activeLang,
+            currentStatus: state.status,
+            savedDateIst: state.proposedDateIst ?? undefined,
+            savedSlot: state.proposedSlot ?? undefined,
+            savedPincode: state.proposedAddressPincode ?? undefined,
+            todayIst: formatIstDate(currentNow),
+          },
+        );
+        preExtracted = ext;
+        llmTokensIn = ext.tokensIn;
+        llmTokensOut = ext.tokensOut;
+        llmCostInr = ext.estimatedCostInr;
+        if (
+          langDet.confidence < 0.65 &&
+          ext.detectedLanguage &&
+          (ext.confidence ?? 0) >= 0.7
+        ) {
+          llmActiveLang = ext.detectedLanguage;
+        }
+        if (
+          !classification.flags.possibleOptOut &&
+          ext.intentHint &&
+          LLM_ROUTABLE_INTENTS.has(ext.intentHint)
+        ) {
+          effectiveIntent = ext.intentHint;
+        }
+      } else {
+        const llmRes = await callLlmSafely(
+          this.llmProvider,
+          masked,
+          piiContext,
+          { reasonCode: ndr.reasonCode, language: activeLang },
+        );
+        llmTokensIn = llmRes.tokensIn;
+        llmTokensOut = llmRes.tokensOut;
+        llmCostInr = llmRes.estimatedCostInr;
+        // Honor LLM language tie-break only when deterministic confidence is low.
+        if (
+          langDet.confidence < 0.65 &&
+          llmRes.detectedLanguage &&
+          (llmRes.confidence ?? 0) >= 0.7
+        ) {
+          llmActiveLang = llmRes.detectedLanguage;
+        }
+        if (llmRes.suggestedClarification?.trim()) {
+          llmSuggestedClarification = llmRes.suggestedClarification.trim();
+        }
+        // Only use non-safety routing hints; never override deterministic safety/confirmation gates
+        if (
+          !classification.flags.possibleOptOut &&
+          llmRes.intentHint &&
+          LLM_ROUTABLE_INTENTS.has(llmRes.intentHint)
+        ) {
+          effectiveIntent = llmRes.intentHint;
+        }
       }
     }
     const resolvedLang: LanguageCode = llmActiveLang;
@@ -1049,6 +1101,7 @@ export class ConversationOrchestrator {
           currentNow,
           tmsClient: params.tmsClient,
           intent: effectiveIntent,
+          preExtracted,
           replyAndReturn,
         });
       }
@@ -1079,6 +1132,7 @@ export class ConversationOrchestrator {
       currentNow,
       tmsClient: params.tmsClient,
       intent: effectiveIntent,
+      preExtracted,
       replyAndReturn,
     });
   }
@@ -1097,6 +1151,7 @@ export class ConversationOrchestrator {
     currentNow: Date;
     tmsClient: TmsClient;
     intent: string;
+    preExtracted?: LlmTurnExtractionResult;
     replyAndReturn: (
       text: string,
       status: ConversationStatus,
@@ -1117,6 +1172,7 @@ export class ConversationOrchestrator {
       currentNow,
       tmsClient,
       intent,
+      preExtracted,
       replyAndReturn,
     } = params;
 
@@ -1208,23 +1264,28 @@ export class ConversationOrchestrator {
         this.llmProvider.extractTurn &&
         (!mergedLine1 || !mergedLandmark || (!extracted.pincode && !prevAddr.pincode))
       ) {
-        const llmExtract = await extractTurnSafely(
-          this.llmProvider,
-          text,
-          {
-            addressLine1: prevAddr.line1,
-            landmark: prevAddr.landmark,
-          },
-          {
-            reasonCode,
-            language: activeLang,
-            currentStatus: status,
-            savedPincode: prevAddr.pincode || undefined,
-            hasLine1: Boolean(mergedLine1),
-            hasLandmark: Boolean(mergedLandmark),
-            todayIst: formatIstDate(currentNow),
-          },
-        );
+        const llmExtract =
+          preExtracted ??
+          (await extractTurnSafely(
+            this.llmProvider,
+            text,
+            {
+              addressLine1: prevAddr.line1,
+              landmark: prevAddr.landmark,
+            },
+            {
+              reasonCode,
+              language: activeLang,
+              currentStatus: status,
+              savedPincode: prevAddr.pincode || undefined,
+              hasLine1: Boolean(mergedLine1),
+              hasLandmark: Boolean(mergedLandmark),
+              todayIst: formatIstDate(currentNow),
+            },
+          ));
+        if (!preExtracted) {
+          await this.recordLlmCost(conversationId, llmExtract.estimatedCostInr);
+        }
         if (!mergedLine1 && llmExtract.line1) mergedLine1 = llmExtract.line1;
         if (!mergedLandmark && llmExtract.landmark)
           mergedLandmark = llmExtract.landmark;
@@ -1425,19 +1486,24 @@ export class ConversationOrchestrator {
 
     // Untrusted structured LLM fallback when regexes miss a relative/typo date or slot.
     if (this.llmProvider.extractTurn && (!targetDate || !targetSlot)) {
-      const llmExtract = await extractTurnSafely(
-        this.llmProvider,
-        text,
-        {},
-        {
-          reasonCode,
-          language: activeLang,
-          currentStatus: status,
-          savedDateIst: targetDate ?? undefined,
-          savedSlot: targetSlot ?? undefined,
-          todayIst: formatIstDate(currentNow),
-        },
-      );
+      const llmExtract =
+        preExtracted ??
+        (await extractTurnSafely(
+          this.llmProvider,
+          text,
+          {},
+          {
+            reasonCode,
+            language: activeLang,
+            currentStatus: status,
+            savedDateIst: targetDate ?? undefined,
+            savedSlot: targetSlot ?? undefined,
+            todayIst: formatIstDate(currentNow),
+          },
+        ));
+      if (!preExtracted) {
+        await this.recordLlmCost(conversationId, llmExtract.estimatedCostInr);
+      }
       if (!targetDate && llmExtract.dateIst) targetDate = llmExtract.dateIst;
       if (!targetSlot && llmExtract.slot) targetSlot = llmExtract.slot;
     }
