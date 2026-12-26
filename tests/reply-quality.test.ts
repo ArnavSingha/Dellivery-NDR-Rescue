@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { detectLanguageFromText } from "@/modules/language/detector";
+import { extractTargetDateIst } from "@/modules/policy/validators";
 import {
   type LlmReplyDraftRequest,
   validateComposedReply,
@@ -204,6 +205,24 @@ describe("detectLanguageFromText precision", () => {
   it("still accurately detects authentic Hinglish messages", () => {
     expect(detectLanguageFromText("kal shaam bhej do", "en").language).toBe(
       "hinglish",
+    );
+  });
+
+  it("parses ISO dates copy-pasted with Unicode non-breaking hyphens (U+2011)", () => {
+    expect(
+      extractTargetDateIst("2026\u201112\u201129", new Date("2026-12-26T10:00:00Z")),
+    ).toBe("2026-12-29");
+    expect(
+      validateComposedReply(
+        "Got it! Should I reschedule for 2026\u201112\u201129 afternoon? Reply Yes to confirm.",
+        {
+          ...baseRequest,
+          stage: "confirm",
+          verifiedFacts: { dateIst: "2026-12-29", slot: "afternoon", tmsVerified: false },
+        },
+      ),
+    ).toBe(
+      "Got it! Should I reschedule for 2026-12-29 afternoon? Reply Yes to confirm.",
     );
   });
 });

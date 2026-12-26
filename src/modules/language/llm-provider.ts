@@ -126,7 +126,11 @@ export function validateComposedReply(
   request: LlmReplyDraftRequest,
 ): string | null {
   if (!draft) return null;
-  const text = draft.trim();
+  // Normalize Unicode non-breaking hyphens/spaces so copy-pasted dates remain pure ASCII.
+  const text = draft
+    .replace(/[\u2010-\u2015\u2212]/g, "-")
+    .replace(/[\u00A0\u202F]/g, " ")
+    .trim();
   if (text.length < 8 || text.length > 360) return null;
 
   // Never allow hallucinated refunds/discounts/free delivery promises.

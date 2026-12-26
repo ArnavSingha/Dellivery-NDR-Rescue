@@ -182,10 +182,12 @@ export function extractTargetDateIst(
   now: Date = new Date(),
 ): string | null {
   const today = getIstDateParts(now).dateStr;
-  const lower = text.toLowerCase();
+  // Normalize Unicode hyphens/dashes (e.g. U+2011 non-breaking hyphen copy-pasted from LLM output).
+  const normalizedText = text.replace(/[\u2010-\u2015\u2212]/g, "-");
+  const lower = normalizedText.toLowerCase();
 
   // Explicit ISO date
-  const iso = text.match(/\b(\d{4}-\d{2}-\d{2})\b/);
+  const iso = normalizedText.match(/\b(\d{4}-\d{2}-\d{2})\b/);
   if (iso && iso[1]) return iso[1];
 
   // Explicit "in N days" / "after N days" / "N din baad" / "N दिन बाद"
