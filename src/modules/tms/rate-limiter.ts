@@ -161,11 +161,11 @@ export class PostgresTmsRateLimiter implements TmsRateLimiter {
     await this.prisma.$transaction(async (tx) => {
       await tx.$executeRaw`
         INSERT INTO "TmsRateLimitBucket" ("keyHash", "tokens", "lastRefillAt", "cooldownUntil", "updatedAt")
-        VALUES (${keyHash}, 0, ${current}, ${cooldownUntil}, ${current})
+        VALUES (${keyHash}, 0, ${cooldownUntil}, ${cooldownUntil}, ${current})
         ON CONFLICT ("keyHash") DO UPDATE
         SET "cooldownUntil" = GREATEST(COALESCE("TmsRateLimitBucket"."cooldownUntil", ${cooldownUntil}), ${cooldownUntil}),
             "tokens" = 0,
-            "lastRefillAt" = ${current},
+            "lastRefillAt" = GREATEST(COALESCE("TmsRateLimitBucket"."lastRefillAt", ${cooldownUntil}), ${cooldownUntil}),
             "updatedAt" = ${current}
       `;
     });

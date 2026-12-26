@@ -23,15 +23,15 @@
 - [x] Clean `.gitignore` excluding `.env`, `*.jsonl`, `pilot-pack/`, `playwright-report/`, `test-results/`
 
 ## Verification & Documentation
-- [x] Complete Vitest suite: **52/52 passed** across 8 test files (including **300/300** live replay)
+- [x] Vitest suite inventory: **61 Vitest** tests across 12 test files (default `npm test` excludes `tests/day3-300-replay.integration.test.ts` so CI/clean clones pass without private data)
+- [x] Playwright browser E2E suite: **2 Playwright** tests (`tests/e2e/ops-desk.spec.ts`)
 - [x] Live TMS sandbox smoke test across all 5 write endpoints + idempotency replay
-- [x] Playwright browser E2E suite installed & configured (`tests/e2e/ops-desk.spec.ts`)
-- [x] Docs complete: `architecture.md`, `database-design.md`, `conversation-state-machine.md`, `tms-reliability.md`, `security-design.md`, `security-audit.md`, `demo-script.md`, `deployment.md`, `final-evaluation.md`
-- [x] Dedicated fail-loud evaluation command added: `npm run test:eval:300` (fails explicitly if `PILOT_DATA_DIR/sample_conversations.jsonl` is unavailable or <300 rows)
-- [x] Local Git commit created on `main` (no remote push performed)
+- [x] Docs present: `discovery.md`, `architecture.md`, `database-design.md`, `conversation-state-machine.md`, `tms-reliability.md`, `security-design.md`, `security-audit.md`, `business-impact.md`, `demo-script.md`, `final-demo-script.md`, `deployment.md`, `scorecard-100.md`, `final-evaluation.md`, `final-gap-analysis.md`, `final-hardening-report.md`
+- [x] Dedicated fail-loud evaluation command: `npm run test:eval:300` (fails explicitly if `PILOT_DATA_DIR/sample_conversations.jsonl` is unavailable or <300 rows; logs `totalCostInr` and `costPerRescuedInr`)
+- [x] GitHub remote configured: `https://github.com/ArnavSingha/Dellivery-NDR-Rescue.git`
 
 ## User Actions Required for Public Launch
-- [ ] Create public GitHub repository, add remote (`git remote add origin <url>`), and push `main`.
-- [ ] Provision managed PostgreSQL + host Next.js app + separate persistent Node.js worker (do **not** run the worker inside a serverless function).
+- [ ] Push `main` to `origin` (`https://github.com/ArnavSingha/Dellivery-NDR-Rescue.git`).
+- [ ] Provision managed PostgreSQL + host Next.js app + separate persistent Node.js worker (`npm run worker:start`, with `:3000/api/health` `HEALTHCHECK` disabled/overridden for the worker container; do **not** run the worker inside a serverless function).
 - [ ] Set platform-managed secrets (`DATABASE_URL`, `CREDENTIAL_ENCRYPTION_KEY`, `PII_HASH_PEPPER`, `OPS_API_KEY`, `TMS_BASE_URL`, `ENABLE_EVAL_ENDPOINTS=true`).
 - [ ] Run `npx prisma migrate deploy` and probe public `/api/health` and `/api/eval/*`.

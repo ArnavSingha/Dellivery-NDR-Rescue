@@ -30,8 +30,13 @@ async function main(): Promise<void> {
   logger.info("worker.started", { workerId, pollIntervalMs: POLL_INTERVAL_MS });
 
   while (!shuttingDown) {
-    const res = await runner.processOne();
-    if (!res.processed) {
+    try {
+      const res = await runner.processOne();
+      if (!res.processed) {
+        await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
+      }
+    } catch (err) {
+      logger.error("worker.loop.error", { workerId, err });
       await new Promise((r) => setTimeout(r, POLL_INTERVAL_MS));
     }
   }

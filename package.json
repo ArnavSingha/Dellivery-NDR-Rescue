@@ -9,7 +9,7 @@
     "worker:start": "tsx src/worker/index.ts",
     "lint": "next lint",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run",
+    "test": "vitest run --exclude tests/day3-300-replay.integration.test.ts",
     "test:watch": "vitest",
     "test:eval:300": "vitest run tests/day3-300-replay.integration.test.ts",
     "db:generate": "prisma generate",

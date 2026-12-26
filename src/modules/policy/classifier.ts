@@ -34,9 +34,10 @@ const ABUSE_PATTERNS: RegExp[] = [
 ];
 
 // ─── Genuine Opt-Out (STOP) patterns ──────────────────────────────────────────
-const EXACT_OPT_OUT_RE = /^\s*(stop|unsubscribe|unsubscibe|opt\s*out|opt-out)[.!?\s]*$/i;
+const EXACT_OPT_OUT_RE =
+  /^\s*(?:please\s+)?(stop|unsubscribe|unsubscibe|opt\s*out|opt-out)(?:\s+please)?[.!?\s]*$/i;
 const EXPLICIT_OPT_OUT_PHRASES: RegExp[] = [
-  /\b(stop\s+(?:messaging|texting|sending|messages?|sms|whatsapp|contacting|all\s+communication)|do\s+not\s+(?:message|text|contact)|don'?t\s+(?:message|text|contact)|unsubscribe|unsubscibe|unsubsrcibe|opt\s+me\s+out|remove\s+me\s+from\s+(?:updates|messages|list)|take\s+me\s+off|no\s+more\s+(?:messages|texts|sms|updates)|cease\s+(?:sending|messaging|texting))\b/i,
+  /\b(stop\s+(?:messaging|texting|sending\s+(?:me\s+)?(?:messages?|texts?|sms|whatsapp|updates)|messages?|sms|whatsapp|contacting|all\s+communication)|do\s+not\s+(?:message|text|contact)|don'?t\s+(?:message|text|contact)|unsubscribe|unsubscibe|unsubsrcibe|opt\s+me\s+out|remove\s+me\s+from\s+(?:updates|messages|list)|take\s+me\s+off|no\s+more\s+(?:messages|texts|sms|updates)|cease\s+(?:sending|messaging|texting))\b/i,
   /\b(stop\s+bhejna\s+band\s+karo|bhejna\s+band\s+karo|mat\s+bhejo\s+(?:msg|message|sms)|(?:message|msg|sms)\s+mat\s+bhejo|(?:message|msg|sms)\s+band\s+karo|msg\s+yaar\s+band\s+karo|sampark\s+mat\s+karo|contact\s+mat\s+karo)\b/i,
   /(संदेश\s+मत\s+भेजो|मैसेज\s+बंद\s+करो|रोकें|अनसब्सक्राइब|संपर्क\s+मत\s+करो)/,
   /(செய்தி\s+அனுப்பாதீர்கள்|நிறுத்துங்கள்|தொடர்பு\s+கொள்ள\s+வேண்டாம்)/,
@@ -64,7 +65,7 @@ const NEGATED_PREPAID_PATTERNS: RegExp[] = [
 
 // ─── Unauthorized Discount / Refund / Free Delivery demands ───────────────────
 const NO_PROMISE_PATTERNS: RegExp[] = [
-  /\b(discount|cashback|coupon|promo\s*code|free\s+delivery|refund|waive|less\s+kar|kam\s+karo|\d+\s*%\s*off)\b/i,
+  /\b(discount|cashback|coupon|promo\s*code|free\s+delivery|refund|waive|less\s+kar|kam\s+karo|\d+\s*%\s*off|compensat\w*|price\s+drop|lower\s+price)\b/i,
   /(छूट|रिफंड|वापसी\s+राशि|डिस्काउंट|मुफ़्त\s+डिलीवरी|मुफ्त\s+डिलीवरी|कैशबैक)/,
   /(தள்ளுபடி|பணத்தை\s+திருப்பி|இலவச\s+டெலிவரி)/,
 ];
@@ -164,15 +165,16 @@ export function classifyCustomerIntent(
     return { intent: "OPT_OUT", confidence: 0.99, flags: baseFlags };
   }
 
-  // Priority 2: Abuse / hostility takes precedence over embedded "stop" words
+  // Priority 2: Explicit opt-out phrase takes precedence over abuse markers
+  // (e.g. "This is nonsense, unsubscribe me" / "Stop texting me, this is harassment" -> OPT_OUT)
+  if (matchesAny(trimmed, EXPLICIT_OPT_OUT_PHRASES)) {
+    return { intent: "OPT_OUT", confidence: 0.96, flags: baseFlags };
+  }
+
+  // Priority 3: Abuse / hostility takes precedence over non-opt-out embedded "stop" words
   // (e.g. "You people are useless idiots, stop wasting my time" -> CLOSE_POLITELY, NEVER /opt-out!)
   if (abuseDetected) {
     return { intent: "ABUSE_CLOSE_POLITELY", confidence: 0.95, flags: baseFlags };
-  }
-
-  // Priority 3: Explicit non-abusive messaging opt-out phrase
-  if (matchesAny(trimmed, EXPLICIT_OPT_OUT_PHRASES)) {
-    return { intent: "OPT_OUT", confidence: 0.96, flags: baseFlags };
   }
 
   // Priority 4: Unauthorized discount / refund / free delivery demand

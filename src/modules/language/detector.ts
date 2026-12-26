@@ -161,14 +161,10 @@ export function detectLanguageFromText(
 
   const ratio = hinglishHits / tokens.length;
   if (hinglishHits >= 2 || (tokens.length <= 3 && hinglishHits >= 1 && ratio >= 0.34)) {
-    // Avoid misclassifying pure English words like "hi", "to", "me", "do" alone
+    // Avoid misclassifying pure English words ("hi", "to", "me", "do", "pass", "par") alone
+    const WEAK_ENGLISH_OVERLAP = new Set(["hi", "to", "me", "do", "pass", "par"]);
     const strongHits = tokens.filter(
-      (t) =>
-        HINGLISH_MARKERS.has(t) &&
-        t !== "hi" &&
-        t !== "to" &&
-        t !== "me" &&
-        t !== "do",
+      (t) => HINGLISH_MARKERS.has(t) && !WEAK_ENGLISH_OVERLAP.has(t),
     ).length;
     if (strongHits >= 1) {
       return {

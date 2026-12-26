@@ -151,13 +151,15 @@ export function extractAddressFields(text: string): ParsedAddressFields {
 export function extractDeliverySlot(text: string): DeliverySlot | null {
   const lower = text.toLowerCase();
   if (
-    /\b(morning|subah|mrng|am)\b/.test(lower) ||
+    /\b(morning|subah|mrng)\b/.test(lower) ||
+    /\b\d{1,2}(?::\d{2})?\s*am\b/.test(lower) ||
     /सुबह|प्रातः|காலை/.test(text)
   ) {
     return "morning";
   }
   if (
-    /\b(afternoon|dopahar|dopehar|noon|pm)\b/.test(lower) ||
+    /\b(afternoon|dopahar|dopehar|noon)\b/.test(lower) ||
+    /\b\d{1,2}(?::\d{2})?\s*pm\b/.test(lower) ||
     /दोपहर|மதியம்/.test(text)
   ) {
     return "afternoon";

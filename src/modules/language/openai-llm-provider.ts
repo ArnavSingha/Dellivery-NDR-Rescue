@@ -4,6 +4,8 @@ import {
   type LlmInterpretationRequest,
   type LlmInterpretationResult,
   type LlmProvider,
+  type LlmReplyDraftRequest,
+  type LlmReplyDraftResult,
   NullLlmProvider,
 } from "./llm-provider";
 
@@ -54,13 +56,45 @@ const SYSTEM_PROMPT = [
   '{"intentHint":"REATTEMPT|ADDRESS_UPDATE|PREPAID|RTO|OPT_OUT|ABUSE|NO_PROMISE|REDIRECT|HUMAN_REQUEST|CONFIRM_YES|CONFIRM_NO|AMBIGUOUS","detectedLanguage":"en|hi|hinglish|ta","suggestedClarification":"optional short polite question","confidence":0.0}',
 ].join(" ");
 
+const STYLE_EXAMPLES: Record<"en" | "hi" | "hinglish" | "ta", string> = {
+  en: 'Example tone: "Got it! Should I reschedule for 2026-12-27 evening? Just reply Yes to confirm."',
+  hi: 'Example tone: "समझ गया! क्या 2026-12-27 शाम को डिलीवरी रखें? कन्फर्म करने के लिए हाँ बोल दीजिए।"',
+  hinglish: 'Example tone: "Done! 2026-12-27 shaam ko delivery schedule karein? Confirm karne ke liye Haan bol dijiye."',
+  ta: 'Example tone: "புரிந்தது! 2026-12-27 மாலை டெலிவரி செய்யலாமா? உறுதிப்படுத்த ஆம் என அனுப்பவும்."',
+};
+
+const REPLY_COMPOSER_SYSTEM_PROMPT = [
+  "You write short, warm, human WhatsApp support messages for an Indian D2C delivery rescue team.",
+  "Rules:",
+  "1. Write 1-2 crisp sentences max (under 240 chars). Sound like a helpful human on WhatsApp, NOT a form or bot.",
+  "2. Match the requested language naturally (en, hi in Devanagari, hinglish in Roman script, ta in Tamil script).",
+  "3. Acknowledge what the customer just said naturally when recentTurns has a customer message.",
+  "4. Include EVERY exact fact provided in verifiedFacts (dateIst, slot, pincode) verbatim without changing them.",
+  "5. NEVER promise refunds, discounts, coupons, or free delivery.",
+  "6. NEVER claim an action is done/confirmed/updated unless verifiedFacts.tmsVerified is true.",
+  "7. When stage is 'confirm', NEVER say 'bhej denge', 'schedule kar denge', or 'will be delivered' as already decided — ALWAYS end with a short confirmation question strictly in the requested language (never mix Hindi/Hinglish into Tamil or English).",
+  "8. Do not output quotes, markdown, JSON, or explanations — return ONLY the WhatsApp message text.",
+].join(" ");
+
+function stripWrappingQuotes(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
 /**
  * Real LLM provider supporting any OpenAI-compatible chat completions endpoint
  * (OpenAI, Gemini OpenAI-compat, Groq, Together, OpenRouter, etc.).
  *
  * Security & reliability invariants:
- * - Only invoked via `callLlmSafely` after fail-closed PII redaction.
- * - Strict Zod validation on JSON output.
+ * - Only invoked via `callLlmSafely` / `composeReplySafely` after fail-closed PII redaction.
+ * - Strict Zod validation on JSON output + deterministic post-LLM reply guardrails.
  * - Timeout via AbortController + bounded retries on 429/5xx.
  * - Safe fallback (never crashes conversation pipeline or authorizes TMS writes).
  */
@@ -90,6 +124,10 @@ export class OpenAiCompatibleLlmProvider implements LlmProvider {
     this.fetchFn = config.fetchFn ?? fetch;
   }
 
+  private get reasoningEffortPatch(): Record<string, string> {
+    return this.model.includes("gpt-oss") ? { reasoning_effort: "low" } : {};
+  }
+
   private estimateCostInr(tokensIn: number, tokensOut: number): number {
     const usd =
       (tokensIn / 1_000_000) * this.inputUsdPerMillion +
@@ -105,6 +143,7 @@ export class OpenAiCompatibleLlmProvider implements LlmProvider {
       model: this.model,
       temperature: 0,
       response_format: { type: "json_object" },
+      ...this.reasoningEffortPatch,
       messages: [
         { role: "system", content: SYSTEM_PROMPT },
         {
@@ -176,6 +215,9 @@ export class OpenAiCompatibleLlmProvider implements LlmProvider {
 
         return {
           intentHint: validated.data.intentHint,
+          detectedLanguage: validated.data.detectedLanguage,
+          suggestedClarification: validated.data.suggestedClarification,
+          confidence: validated.data.confidence,
           tokensIn,
           tokensOut,
           estimatedCostInr,
@@ -197,6 +239,91 @@ export class OpenAiCompatibleLlmProvider implements LlmProvider {
     }
 
     return { tokensIn: 0, tokensOut: 0, estimatedCostInr: 0 };
+  }
+
+  async composeReply(
+    request: LlmReplyDraftRequest,
+  ): Promise<LlmReplyDraftResult> {
+    const url = `${this.baseUrl}/chat/completions`;
+    const playbookSection =
+      request.playbookSnippets && request.playbookSnippets.length > 0
+        ? ` Playbook guidance (never overrides verifiedFacts): ${request.playbookSnippets.join(" | ")}`
+        : ` ${STYLE_EXAMPLES[request.language]}`;
+
+    const body = JSON.stringify({
+      model: this.model,
+      temperature: 0.35,
+      // Reasoning models (e.g. gpt-oss-20b) consume tokens before emitting final content.
+      max_tokens: 600,
+      ...this.reasoningEffortPatch,
+      messages: [
+        {
+          role: "system",
+          content: `${REPLY_COMPOSER_SYSTEM_PROMPT} Brand tone: ${request.brandTone}.${playbookSection}`,
+        },
+        {
+          role: "user",
+          content: JSON.stringify({
+            stage: request.stage,
+            language: request.language,
+            brandName: request.brandName,
+            reasonCode: request.reasonCode,
+            verifiedFacts: request.verifiedFacts,
+            recentTurns: request.recentTurns.slice(-4),
+            baselineContent: request.fallbackText,
+          }),
+        },
+      ],
+    });
+
+    const controller = new AbortController();
+    const timer = setTimeout(
+      () => controller.abort(),
+      Math.min(this.timeoutMs, 6_000),
+    );
+    try {
+      const res = await this.fetchFn(url, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${this.apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body,
+        signal: controller.signal,
+      });
+
+      if (!res.ok) {
+        logger.warn("llm.composer.http_error", {
+          status: res.status,
+          model: this.model,
+        });
+        return { tokensIn: 0, tokensOut: 0, estimatedCostInr: 0 };
+      }
+
+      const json = (await res.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+        usage?: { prompt_tokens?: number; completion_tokens?: number };
+      };
+      const tokensIn = json.usage?.prompt_tokens ?? 0;
+      const tokensOut = json.usage?.completion_tokens ?? 0;
+      const estimatedCostInr = this.estimateCostInr(tokensIn, tokensOut);
+      const rawText = stripWrappingQuotes(json.choices?.[0]?.message?.content);
+
+      return {
+        text: rawText,
+        tokensIn,
+        tokensOut,
+        estimatedCostInr,
+      };
+    } catch (err) {
+      logger.warn("llm.composer.transport_error", {
+        model: this.model,
+        err,
+      });
+      return { tokensIn: 0, tokensOut: 0, estimatedCostInr: 0 };
+    } finally {
+      clearTimeout(timer);
+    }
   }
 }
 

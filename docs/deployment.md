@@ -1,11 +1,11 @@
 # Dellivery NDR Rescue — Deployment Guide
 
-> **Honest status:** This workspace is **not** currently connected to a GitHub remote or cloud hosting account, so no public repository URL or live cloud deployment URL has been fabricated. Everything below is ready to deploy once credentials/hosting are connected.
+> **Honest status:** GitHub remote is configured at `https://github.com/ArnavSingha/Dellivery-NDR-Rescue.git`, while **live cloud deployment is still pending** (no live cloud URL has been provisioned or claimed). Everything below is ready to deploy once hosting and secrets are configured.
 
 ## Required Production Components
 1. **PostgreSQL 16** (managed Postgres: Neon, Supabase, RDS, Railway, or Render).
 2. **Next.js App Server** (`npm run build && npm run start`).
-3. **Standalone Background Worker** (separate process running `src/worker/index.ts`, e.g., via `tsx` or compiled JS).
+3. **Standalone Background Worker** (separate process running `npm run worker:start`, i.e., `tsx src/worker/index.ts`). If reusing the `Dockerfile`, override/disable its `:3000/api/health` `HEALTHCHECK` for the worker container.
 
 ## Required Environment Variables (Platform-Managed Secrets)
 | Variable | Purpose | Notes |
@@ -41,4 +41,4 @@
 
 ## GitHub Publication Pre-Flight Audit
 - Confirm `.gitignore` excludes `.env`, `pilot-pack/`, `*.jsonl`, `*.csv`, `ndr_events*`, `sample_conversations*`, `dellivery_pack*`.
-- Confirm zero raw pilot dataset files and zero hardcoded secrets exist in the repository before running `git init` / pushing.
+- Confirm zero raw pilot dataset files and zero hardcoded secrets exist in the repository before pushing `main` to `https://github.com/ArnavSingha/Dellivery-NDR-Rescue.git`.

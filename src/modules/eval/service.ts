@@ -19,6 +19,7 @@ import {
 } from "@/modules/tms/operation-executor";
 import { PostgresTmsRateLimiter } from "@/modules/tms/rate-limiter";
 import type { HttpTransport } from "@/modules/tms/types";
+import { buildLiveShipmentReconciler } from "@/worker/job-runner";
 import type {
   EvalCreateConversationResponse,
   EvalSendMessageResponse,
@@ -138,7 +139,8 @@ export class EvalService {
     this.executor = new TmsOperationExecutor(config.prisma, {
       encryptionKey: config.encryptionKey,
       workerId: config.workerId ?? "eval-api",
-      reconciler: config.reconciler,
+      reconciler:
+        config.reconciler ?? buildLiveShipmentReconciler(config.encryptionKey),
     });
     const { provider } = createConfiguredLlmProvider();
     this.orchestrator = new ConversationOrchestrator({
@@ -169,10 +171,31 @@ export class EvalService {
     const keyHash = fingerprintApiKey(input.tms_api_key);
     const client = this.buildTmsClient(input.tms_api_key);
 
-    // 1. Authenticate against TMS & fetch authoritative NDR for AWB
-    let page: Record<string, unknown>;
+    // 1. Authenticate against TMS & fetch authoritative NDR for AWB (scan past page 1 if filter ignored)
+    const perPage = 50;
+    const maxPages = 20;
+    let ndrData: RawNdrEvent | null = null;
     try {
-      page = await client.listNdr({ awb: input.awb, perPage: 50, page: 1 });
+      for (let pageNum = 1; pageNum <= maxPages; pageNum += 1) {
+        const page = await client.listNdr({
+          awb: input.awb,
+          perPage,
+          page: pageNum,
+        });
+        ndrData = extractNdrFromPage(page, input.awb);
+        if (ndrData) break;
+
+        const hasNextPage =
+          Boolean(page.next_page) || page.has_more === true;
+        const pageItems = Array.isArray(page.data)
+          ? page.data
+          : Array.isArray(page.items)
+            ? page.items
+            : [];
+        if (!hasNextPage && pageItems.length < perPage) {
+          break;
+        }
+      }
     } catch (err) {
       if (err instanceof TmsError) {
         if (err.kind === "UNAUTHORIZED") {
@@ -189,7 +212,6 @@ export class EvalService {
       throw new EvalHttpError(502, "Failed to contact TMS");
     }
 
-    const ndrData = extractNdrFromPage(page, input.awb);
     if (!ndrData) {
       throw new EvalHttpError(404, "NDR event not found for supplied AWB");
     }
@@ -240,7 +262,11 @@ export class EvalService {
       update: {
         paymentMode: ndrData.payment_mode,
         codAmount: ndrData.cod_amount,
+        customerNameEnc: encName,
+        customerPhoneEnc: encPhone,
+        customerPhoneHash: phoneHash,
         preferredLanguageRaw: ndrData.customer.preferred_language ?? null,
+        addressLine1Enc: encAddrLine1,
         addressCity: ndrData.address.city,
         addressPincode: ndrData.address.pincode,
         lastSyncedAt: this.now(),
@@ -369,11 +395,17 @@ export class EvalService {
 
     const client = this.buildTmsClient(decryptedApiKey);
 
-    const response = await this.orchestrator.handleCustomerMessage({
-      conversationId: conv.id,
-      text: input.text,
-      tmsClient: client,
-    });
+    const response = await this.prisma.$transaction(
+      async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${conv.id}))`;
+        return this.orchestrator.handleCustomerMessage({
+          conversationId: conv.id,
+          text: input.text,
+          tmsClient: client,
+        });
+      },
+      { timeout: 30_000, maxWait: 10_000 },
+    );
 
     return {
       messages: response.messages,

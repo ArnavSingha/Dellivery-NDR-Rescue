@@ -19,9 +19,15 @@ import {
 } from "@/modules/language/detector";
 import {
   callLlmSafely,
+  composeReplySafely,
   type LlmProvider,
   NullLlmProvider,
+  type ReplyStage,
 } from "@/modules/language/llm-provider";
+import {
+  LocalPlaybookRetriever,
+  type PlaybookRetriever,
+} from "@/modules/language/playbook-retriever";
 import {
   buildConfirmationPrompt,
   buildGreeting,
@@ -50,6 +56,7 @@ import {
 import { logger } from "@/modules/security/logger";
 import { redactPiiForLlm } from "@/modules/security/pii-redactor";
 import type { TmsClient } from "@/modules/tms/client";
+import { TmsError } from "@/modules/tms/errors";
 import type { TmsOperationExecutor } from "@/modules/tms/operation-executor";
 import type { DeliverySlot, TmsRawObject } from "@/modules/tms/types";
 import { assertValidTransition, isTerminalState } from "./state-machine";
@@ -65,6 +72,7 @@ export interface OrchestratorDeps {
   encryptionKey: string;
   executor: TmsOperationExecutor;
   llmProvider?: LlmProvider;
+  playbookRetriever?: PlaybookRetriever;
   now?: () => Date;
   messagingUnitCostInr?: number;
 }
@@ -79,11 +87,21 @@ interface ProposedAddressPayload {
 function isPincodeServiceable(response: TmsRawObject): boolean {
   // Defensive check without inventing undocumented schema:
   // honor explicit false flags if present; otherwise accept 2xx response.
+  if (response.valid === false) return false;
   if (response.serviceable === false) return false;
   if (response.is_serviceable === false) return false;
   if (response.available === false) return false;
   return true;
 }
+
+const LLM_ROUTABLE_INTENTS = new Set<string>([
+  "REQUEST_RTO",
+  "REQUEST_PREPAID",
+  "PROVIDE_ADDRESS",
+  "PROVIDE_REATTEMPT",
+  "HUMAN_REQUEST",
+  "OFF_TOPIC_REDIRECT",
+]);
 
 function consentTypeForOp(op: TmsOperationType): ConsentType {
   switch (op) {
@@ -131,11 +149,32 @@ function endpointForOp(awb: string, op: TmsOperationType): string {
   }
 }
 
+const BRAND_TONE_PRESETS: Record<string, string> = {
+  "the souled store": "friendly, upbeat, concise WhatsApp",
+  boat: "friendly, energetic, concise WhatsApp",
+  snitch: "friendly, modern, concise WhatsApp",
+  bewakoof: "warm, casual, polite WhatsApp",
+  wakefit: "calm, reassuring, concise WhatsApp",
+  "lenskart lite": "clear, polite, reassuring WhatsApp",
+  "bombay shaving co": "sharp, polite, concise WhatsApp",
+  "sugar cosmetics": "warm, polite, concise WhatsApp",
+  plum: "warm, friendly, concise WhatsApp",
+  mamaearth: "warm, caring, concise WhatsApp",
+};
+
+function resolveBrandTone(brandName: string): string {
+  return (
+    BRAND_TONE_PRESETS[brandName.trim().toLowerCase()] ??
+    "warm, concise, human WhatsApp"
+  );
+}
+
 export class ConversationOrchestrator {
   private readonly prisma: PrismaClient;
   private readonly encryptionKey: string;
   private readonly executor: TmsOperationExecutor;
   private readonly llmProvider: LlmProvider;
+  private readonly playbookRetriever: PlaybookRetriever;
   private readonly now: () => Date;
   private readonly messagingUnitCostInr: number;
 
@@ -144,6 +183,8 @@ export class ConversationOrchestrator {
     this.encryptionKey = deps.encryptionKey;
     this.executor = deps.executor;
     this.llmProvider = deps.llmProvider ?? new NullLlmProvider();
+    this.playbookRetriever =
+      deps.playbookRetriever ?? new LocalPlaybookRetriever();
     this.now = deps.now ?? (() => new Date());
     this.messagingUnitCostInr = deps.messagingUnitCostInr ?? 0.35;
   }
@@ -444,7 +485,17 @@ export class ConversationOrchestrator {
     };
 
     // Always mask PII safely before logging or LLM processing (fail-closed)
-    const masked = redactPiiForLlm(params.text, piiContext).maskedText;
+    let masked = redactPiiForLlm(params.text, piiContext).maskedText;
+    // Also redact newly supplied address/landmark text in ADDRESS_ISSUE turns
+    if (ndr.reasonCode === "ADDRESS_ISSUE") {
+      const extractedNewAddr = extractAddressFields(params.text);
+      if (extractedNewAddr.line1 || extractedNewAddr.landmark) {
+        masked = redactPiiForLlm(masked, {
+          addressLine1: extractedNewAddr.line1,
+          landmark: extractedNewAddr.landmark,
+        }).maskedText;
+      }
+    }
 
     // Detect dynamic turn language (never inferred from city or pincode!)
     const langDet = detectLanguageFromText(params.text, state.detectedLanguage);
@@ -488,17 +539,40 @@ export class ConversationOrchestrator {
     let llmTokensIn = 0;
     let llmTokensOut = 0;
     let llmCostInr = 0;
+    let effectiveIntent: string = classification.intent;
+    let llmSuggestedClarification: string | undefined;
+    let llmActiveLang: LanguageCode = activeLang;
     if (classification.intent === "AMBIGUOUS") {
       const llmRes = await callLlmSafely(
         this.llmProvider,
-        params.text,
+        masked,
         piiContext,
         { reasonCode: ndr.reasonCode, language: activeLang },
       );
       llmTokensIn = llmRes.tokensIn;
       llmTokensOut = llmRes.tokensOut;
       llmCostInr = llmRes.estimatedCostInr;
+      // Honor LLM language tie-break only when deterministic confidence is low.
+      if (
+        langDet.confidence < 0.65 &&
+        llmRes.detectedLanguage &&
+        (llmRes.confidence ?? 0) >= 0.7
+      ) {
+        llmActiveLang = llmRes.detectedLanguage;
+      }
+      if (llmRes.suggestedClarification?.trim()) {
+        llmSuggestedClarification = llmRes.suggestedClarification.trim();
+      }
+      // Only use non-safety routing hints; never override deterministic safety/confirmation gates
+      if (
+        !classification.flags.possibleOptOut &&
+        llmRes.intentHint &&
+        LLM_ROUTABLE_INTENTS.has(llmRes.intentHint)
+      ) {
+        effectiveIntent = llmRes.intentHint;
+      }
     }
+    const resolvedLang: LanguageCode = llmActiveLang;
 
     const inboundMsg = await this.appendMessage({
       conversationId: conv.id,
@@ -507,7 +581,7 @@ export class ConversationOrchestrator {
       language: activeLang,
       text: params.text,
       maskedText: masked,
-      intent: classification.intent,
+      intent: effectiveIntent,
       policyFlags: classification.flags as unknown as Prisma.InputJsonValue,
       tokensIn: llmTokensIn,
       tokensOut: llmTokensOut,
@@ -527,21 +601,114 @@ export class ConversationOrchestrator {
       text: string,
       status: ConversationStatus,
     ): Promise<ConversationTurnResponse> => {
+      let finalText = text;
+      let replyTokensIn = 0;
+      let replyTokensOut = 0;
+      let replyCostInr = 0;
+
+      // Use guardrailed LLM phrasing only when a composer is configured and NOT on hard STOP/handoff exits.
+      if (
+        this.llmProvider.composeReply &&
+        status !== "OPTED_OUT" &&
+        status !== "HUMAN_HANDOFF"
+      ) {
+        const recent = await this.prisma.message.findMany({
+          where: { conversationId: conv.id },
+          orderBy: { sequenceNo: "desc" },
+          take: 4,
+          select: { direction: true, maskedContent: true },
+        });
+        const recentTurns = recent.reverse().map((m) => ({
+          role:
+            m.direction === "INBOUND"
+              ? ("customer" as const)
+              : ("agent" as const),
+          maskedText: m.maskedContent,
+        }));
+        const latestState = await this.prisma.conversationState.findUnique({
+          where: { conversationId: conv.id },
+          select: {
+            pendingActionType: true,
+            proposedDateIst: true,
+            proposedSlot: true,
+            proposedAddressPincode: true,
+          },
+        });
+        const tmsVerified =
+          status === "RESOLVED" || status === "RTO_CONFIRMED";
+        const stage: ReplyStage = tmsVerified
+          ? "verified_success"
+          : status === "AWAITING_CONFIRMATION"
+            ? "confirm"
+            : effectiveIntent === "NO_PROMISE"
+              ? "no_promise"
+              : effectiveIntent === "OFF_TOPIC_REDIRECT"
+                ? "redirect"
+                : status === "CLOSED"
+                  ? "close_politely"
+                  : "ask_details";
+
+        const brandTone = resolveBrandTone(shipment.brand.name);
+        const snippets = await this.playbookRetriever.retrieve({
+          brandName: shipment.brand.name,
+          reasonCode: ndr.reasonCode,
+          language: resolvedLang,
+          stage,
+        });
+        const fallbackCandidate =
+          effectiveIntent === "AMBIGUOUS" && llmSuggestedClarification
+            ? llmSuggestedClarification
+            : text;
+
+        const composed = await composeReplySafely(this.llmProvider, {
+          stage,
+          language: resolvedLang,
+          brandName: shipment.brand.name,
+          brandTone,
+          reasonCode: ndr.reasonCode,
+          recentTurns,
+          playbookSnippets: snippets.map((s) => s.text),
+          verifiedFacts: {
+            dateIst: latestState?.proposedDateIst ?? undefined,
+            slot: latestState?.proposedSlot ?? undefined,
+            pincode: latestState?.proposedAddressPincode ?? undefined,
+            codAmount: shipment.codAmount,
+            itemName: shipment.itemName,
+            tmsVerified,
+            action: latestState?.pendingActionType ?? undefined,
+          },
+          fallbackText: fallbackCandidate,
+        });
+        finalText = composed.text;
+        replyTokensIn = composed.tokensIn;
+        replyTokensOut = composed.tokensOut;
+        replyCostInr = composed.estimatedCostInr;
+        logger.info("llm.reply.composed", {
+          conversationId: conv.id,
+          stage,
+          language: resolvedLang,
+          usedLlm: composed.usedLlm,
+          snippetCount: snippets.length,
+        });
+      }
+
       await this.appendMessage({
         conversationId: conv.id,
         direction: "OUTBOUND",
         senderType: "AGENT",
         language: activeLang,
-        text,
-        maskedText: text,
-        costInr: this.messagingUnitCostInr,
+        text: finalText,
+        maskedText: finalText,
+        tokensIn: replyTokensIn,
+        tokensOut: replyTokensOut,
+        costInr: this.messagingUnitCostInr + replyCostInr,
       });
       await this.prisma.conversationState.update({
         where: { conversationId: conv.id },
         data: { lastAgentMessageAt: this.now() },
       });
       return {
-        messages: [{ text }],
+        messages: [{ text: finalText }],
         status,
         language: activeLang,
       };
@@ -631,6 +798,10 @@ export class ConversationOrchestrator {
 
     // ─── PRIORITY 2: Abuse / Hostility (NO TMS write-back, NEVER /opt-out!) ──
     if (classification.intent === "ABUSE_CLOSE_POLITELY") {
+      await this.prisma.scheduledJob.updateMany({
+        where: { conversationId: conv.id, status: "PENDING" },
+        data: { status: "CANCELLED" },
+      });
       await this.transitionState(conv.id, state.status, "CLOSED", commonStatePatch);
       await this.finalizeOutcome(
         conv.id,
@@ -682,7 +853,7 @@ export class ConversationOrchestrator {
     }
 
     // ─── PRIORITY 4: Explicit Human Request ──────────────────────────────────
-    if (classification.intent === "HUMAN_REQUEST") {
+    if (effectiveIntent === "HUMAN_REQUEST") {
       await this.transitionState(conv.id, state.status, "HUMAN_HANDOFF", commonStatePatch);
       await this.openHandoff({
         conversationId: conv.id,
@@ -697,7 +868,7 @@ export class ConversationOrchestrator {
     }
 
     // ─── PRIORITY 5: Off-topic Query ─────────────────────────────────────────
-    if (classification.intent === "OFF_TOPIC_REDIRECT") {
+    if (effectiveIntent === "OFF_TOPIC_REDIRECT") {
       await this.prisma.conversationState.update({
         where: { conversationId: conv.id },
         data: {
@@ -787,7 +958,14 @@ export class ConversationOrchestrator {
         if (opRes.verifiedSucceeded) {
           const finalStatus: ConversationStatus =
             opType === "RTO" ? "RTO_CONFIRMED" : "RESOLVED";
-          await this.transitionState(conv.id, "WRITE_PENDING", finalStatus, {});
+          await this.transitionState(
+            conv.id,
+            "WRITE_PENDING",
+            finalStatus,
+            opType === "ADDRESS_UPDATE"
+              ? { proposedAddressEnc: null, proposedAddressPincode: null }
+              : {},
+          );
           await this.finalizeOutcome(
             conv.id,
             outcomeTypeForOp(opType),
@@ -831,10 +1009,55 @@ export class ConversationOrchestrator {
           proposedAddressEnc: null,
           proposedAddressPincode: null,
         });
+        const changePrompt: Record<LanguageCode, string> = {
+          en: "No problem — I haven't made any changes. Please tell me what you'd like to update instead.",
+          hi: "कोई बात नहीं — मैंने कोई बदलाव नहीं किया है। कृपया बताएं आप क्या बदलना चाहते हैं।",
+          hinglish: "Koi baat nahi — maine koi change nahi kiya hai. Kripya batayein aap kya update karna chahte hain.",
+          ta: "பரவாயில்லை — எந்த மாற்றமும் செய்யப்படவில்லை. எதை மாற்ற விரும்புகிறீர்கள் என்பதைத் தெரிவிக்கவும்.",
+        };
         return replyAndReturn(
-          STATIC_TEMPLATES.clarifyConfirmation[activeLang],
+          changePrompt[activeLang],
           "COLLECTING_DETAILS",
         );
+      }
+
+      // If customer provides a clear modification instead of a yes/no
+      // (e.g. "No, deliver tomorrow evening instead"), re-parse and propose it.
+      if (
+        effectiveIntent === "REQUEST_RTO" ||
+        effectiveIntent === "REQUEST_PREPAID" ||
+        effectiveIntent === "PROVIDE_ADDRESS" ||
+        effectiveIntent === "PROVIDE_REATTEMPT"
+      ) {
+        await this.transitionState(
+          conv.id,
+          "AWAITING_CONFIRMATION",
+          "COLLECTING_DETAILS",
+          {
+            ...commonStatePatch,
+            pendingActionType: null,
+            proposedDateIst: null,
+            proposedSlot: null,
+            proposedAddressEnc: null,
+            proposedAddressPincode: null,
+          },
+        );
+        return this.handleReasonWorkflow({
+          conversationId: conv.id,
+          shipmentId: shipment.id,
+          status: "COLLECTING_DETAILS",
+          reasonCode: ndr.reasonCode,
+          activeLang,
+          text: params.text,
+          shipmentCity: shipment.addressCity,
+          invalidPincodeAttempts: state.invalidPincodeAttempts,
+          commonStatePatch,
+          brandPolicy,
+          currentNow,
+          tmsClient: params.tmsClient,
+          intent: effectiveIntent,
+          replyAndReturn,
+        });
       }
 
       // Ambiguous reply during confirmation: NEVER infer consent!
@@ -851,6 +1074,7 @@ export class ConversationOrchestrator {
     // ─── PRIORITY 7: Reason-Specific Workflows ───────────────────────────────
     return this.handleReasonWorkflow({
       conversationId: conv.id,
+      shipmentId: shipment.id,
       status: state.status,
       reasonCode: ndr.reasonCode,
       activeLang,
@@ -861,13 +1085,14 @@ export class ConversationOrchestrator {
       brandPolicy,
       currentNow,
       tmsClient: params.tmsClient,
-      intent: classification.intent,
+      intent: effectiveIntent,
       replyAndReturn,
     });
   }
 
   private async handleReasonWorkflow(params: {
     conversationId: string;
+    shipmentId: string;
     status: ConversationStatus;
     reasonCode: NdrReasonCode;
     activeLang: LanguageCode;
@@ -886,6 +1111,7 @@ export class ConversationOrchestrator {
   }): Promise<ConversationTurnResponse> {
     const {
       conversationId,
+      shipmentId,
       status,
       reasonCode,
       activeLang,
@@ -900,8 +1126,39 @@ export class ConversationOrchestrator {
       replyAndReturn,
     } = params;
 
+    const handoffIfDisallowed = async (
+      operationType: TmsOperationType,
+    ): Promise<ConversationTurnResponse | null> => {
+      const allowedCheck = isOperationAllowed({
+        reasonCode,
+        operationType,
+        brandPolicy,
+      });
+      if (!allowedCheck.allowed) {
+        await this.transitionState(
+          conversationId,
+          status,
+          "HUMAN_HANDOFF",
+          commonStatePatch,
+        );
+        await this.openHandoff({
+          conversationId,
+          shipmentId,
+          reason: "TMS_WRITE_FAILED",
+          note: allowedCheck.reason ?? "Operation disallowed by policy",
+        });
+        return replyAndReturn(
+          STATIC_TEMPLATES.humanHandoff[activeLang],
+          "HUMAN_HANDOFF",
+        );
+      }
+      return null;
+    };
+
     // RTO request (e.g. CUSTOMER_REFUSED: "I never ordered this. Cancel it.")
     if (intent === "REQUEST_RTO") {
+      const blocked = await handoffIfDisallowed("RTO");
+      if (blocked) return blocked;
       await this.transitionState(conversationId, status, "AWAITING_CONFIRMATION", {
         ...commonStatePatch,
         pendingActionType: "RTO",
@@ -916,6 +1173,8 @@ export class ConversationOrchestrator {
 
     // Prepaid switch request (COD_NOT_READY)
     if (intent === "REQUEST_PREPAID") {
+      const blocked = await handoffIfDisallowed("PAYMENT_MODE_PREPAID");
+      if (blocked) return blocked;
       await this.transitionState(conversationId, status, "AWAITING_CONFIRMATION", {
         ...commonStatePatch,
         pendingActionType: "PAYMENT_MODE_PREPAID",
@@ -932,6 +1191,8 @@ export class ConversationOrchestrator {
 
     // Address update workflow (ADDRESS_ISSUE or customer sends address details)
     if (reasonCode === "ADDRESS_ISSUE" || intent === "PROVIDE_ADDRESS") {
+      const blocked = await handoffIfDisallowed("ADDRESS_UPDATE");
+      if (blocked) return blocked;
       const existingState = await this.prisma.conversationState.findUnique({
         where: { conversationId },
         select: { proposedAddressEnc: true },
@@ -1021,11 +1282,30 @@ export class ConversationOrchestrator {
           );
         }
       } catch (err) {
+        const isTransient =
+          err instanceof TmsError
+            ? err.retryable ||
+              err.kind === "RATE_LIMITED" ||
+              err.kind === "TRANSIENT_SERVER" ||
+              err.kind === "AMBIGUOUS_TIMEOUT" ||
+              err.kind === "NETWORK_ERROR"
+            : false;
         logger.warn("address.pincode_check_failed", {
           conversationId,
-          pincode: pinCheck.normalized,
+          transient: isTransient,
           err,
         });
+        if (isTransient) {
+          await this.transitionState(
+            conversationId,
+            "VALIDATING_DETAILS",
+            "COLLECTING_DETAILS",
+          );
+          return replyAndReturn(
+            STATIC_TEMPLATES.tmsPendingOrReview[activeLang],
+            "COLLECTING_DETAILS",
+          );
+        }
         await this.transitionState(conversationId, "VALIDATING_DETAILS", "COLLECTING_DETAILS", {
           invalidPincodeAttempts: invalidPincodeAttempts + 1,
         });
@@ -1082,6 +1362,8 @@ export class ConversationOrchestrator {
     }
 
     // Reattempt workflow (CUSTOMER_NOT_REACHABLE / FUTURE_DELIVERY_REQUESTED / fallback)
+    const reattemptBlocked = await handoffIfDisallowed("REATTEMPT");
+    if (reattemptBlocked) return reattemptBlocked;
     const suggestedDates = getNextValidReattemptDates(
       3,
       currentNow,

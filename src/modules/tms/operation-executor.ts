@@ -1,9 +1,9 @@
-import type {
+import {
   Prisma,
-  PrismaClient,
-  TmsOperation,
-  TmsOperationStatus,
-  TmsOperationType,
+  type PrismaClient,
+  type TmsOperation,
+  type TmsOperationStatus,
+  type TmsOperationType,
 } from "@prisma/client";
 import {
   deserializeEnvelope,
@@ -56,13 +56,31 @@ export interface ExecutorConfig {
   reconciler?: AmbiguousWriteReconciler;
 }
 
-function canonicalJson(obj: Record<string, unknown>): string {
-  const sortedKeys = Object.keys(obj).sort();
-  const normalized: Record<string, unknown> = {};
-  for (const k of sortedKeys) {
-    normalized[k] = obj[k];
+function canonicalizeValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeValue);
   }
-  return JSON.stringify(normalized);
+  if (value !== null && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    const sortedKeys = Object.keys(record).sort();
+    const normalized: Record<string, unknown> = {};
+    for (const k of sortedKeys) {
+      normalized[k] = canonicalizeValue(record[k]);
+    }
+    return normalized;
+  }
+  return value;
+}
+
+function canonicalJson(obj: Record<string, unknown>): string {
+  return JSON.stringify(canonicalizeValue(obj));
+}
+
+function isPrismaUniqueConstraintError(err: unknown): boolean {
+  return (
+    err instanceof Prisma.PrismaClientKnownRequestError &&
+    err.code === "P2002"
+  );
 }
 
 export function buildDeterministicIdempotencyKey(params: {
@@ -194,6 +212,9 @@ export class TmsOperationExecutor {
       });
       return { operation: created, created: true };
     } catch (err) {
+      if (!isPrismaUniqueConstraintError(err)) {
+        throw err;
+      }
       // Handle concurrent duplicate insert cleanly by returning the winner
       const raceWinner = await this.prisma.tmsOperation.findUnique({
         where: {
@@ -223,8 +244,18 @@ export class TmsOperationExecutor {
         SELECT "id"
         FROM "TmsOperation"
         WHERE "id" = ${operationId}
-          AND "status" IN ('PENDING', 'UNKNOWN')
-          AND ("leaseExpiresAt" IS NULL OR "leaseExpiresAt" < (${now}::timestamptz AT TIME ZONE 'UTC'))
+          AND (
+            (
+              "status" IN ('PENDING', 'UNKNOWN')
+              AND ("leaseExpiresAt" IS NULL OR "leaseExpiresAt" < (${now}::timestamptz AT TIME ZONE 'UTC'))
+              AND ("nextRetryAt" IS NULL OR "nextRetryAt" <= (${now}::timestamptz AT TIME ZONE 'UTC'))
+            )
+            OR (
+              "status" = 'IN_FLIGHT'
+              AND "leaseExpiresAt" IS NOT NULL
+              AND "leaseExpiresAt" < (${now}::timestamptz AT TIME ZONE 'UTC')
+            )
+          )
         FOR UPDATE SKIP LOCKED
       `;
 
@@ -299,6 +330,55 @@ export class TmsOperationExecutor {
         operation: latest,
         verifiedSucceeded: latest.status === "SUCCEEDED",
         wasDuplicateOrAlreadyHandled: true,
+      };
+    }
+
+    // Abort before calling TMS if an ops human has taken over the conversation
+    const conversation = await this.prisma.conversation.findUnique({
+      where: { id: leased.conversationId },
+      select: { humanTakeoverActive: true },
+    });
+    if (conversation?.humanTakeoverActive) {
+      const pauseTime = new Date();
+      const paused = await this.prisma.$transaction(async (tx) => {
+        const op = await tx.tmsOperation.update({
+          where: { id: leased.id },
+          data: {
+            status: "NEEDS_REVIEW",
+            errorMessageRedacted: "Paused: human takeover active",
+            lockedBy: null,
+            lockedAt: null,
+            leaseExpiresAt: null,
+            history: appendHistory(leased.history, {
+              ts: pauseTime.toISOString(),
+              from: "IN_FLIGHT",
+              to: "NEEDS_REVIEW",
+              attempt: leased.attemptCount,
+              note: "Paused: human takeover active",
+            }),
+          },
+        });
+
+        await tx.shipmentTimelineEvent.create({
+          data: {
+            shipmentId,
+            eventType: `TMS_OP_NEEDS_REVIEW_${leased.operationType}`,
+            source: "worker",
+            detailsMasked: {
+              operationId: op.id,
+              idempotencyKey: op.idempotencyKey,
+              reason: "human_takeover_active",
+            },
+          },
+        });
+
+        return op;
+      });
+
+      return {
+        operation: paused,
+        verifiedSucceeded: false,
+        wasDuplicateOrAlreadyHandled: false,
       };
     }
 
@@ -463,27 +543,45 @@ export class TmsOperationExecutor {
   ): Promise<ExecuteOperationResult> {
     const now = new Date();
 
-    // First mark UNKNOWN in DB before attempting any read reconciliation
-    let op = await this.prisma.tmsOperation.update({
-      where: { id: leased.id },
-      data: {
-        status: "UNKNOWN",
-        lastHttpStatus: tmsErr.httpStatus ?? null,
-        errorCode: tmsErr.kind,
-        errorMessageRedacted: tmsErr.message,
-        lockedBy: null,
-        lockedAt: null,
-        leaseExpiresAt: null,
-        history: appendHistory(leased.history, {
-          ts: now.toISOString(),
-          from: "IN_FLIGHT",
-          to: "UNKNOWN",
-          attempt: leased.attemptCount,
-          errorKind: tmsErr.kind,
-          note: "Ambiguous write outcome; requires reconciliation",
-        }),
-      },
+    // First mark UNKNOWN in DB (keeping the lease held during reconciliation)
+    let op = await this.prisma.$transaction(async (tx) => {
+      const marked = await tx.tmsOperation.update({
+        where: { id: leased.id },
+        data: {
+          status: "UNKNOWN",
+          lastHttpStatus: tmsErr.httpStatus ?? null,
+          errorCode: tmsErr.kind,
+          errorMessageRedacted: tmsErr.message,
+          history: appendHistory(leased.history, {
+            ts: now.toISOString(),
+            from: "IN_FLIGHT",
+            to: "UNKNOWN",
+            attempt: leased.attemptCount,
+            errorKind: tmsErr.kind,
+            note: "Ambiguous write outcome; requires reconciliation",
+          }),
+        },
+      });
+
+      await tx.shipmentTimelineEvent.create({
+        data: {
+          shipmentId,
+          eventType: `TMS_OP_UNKNOWN_${leased.operationType}`,
+          source: "tms",
+          detailsMasked: {
+            operationId: marked.id,
+            idempotencyKey: marked.idempotencyKey,
+            errorKind: tmsErr.kind,
+            httpStatus: tmsErr.httpStatus,
+          },
+        },
+      });
+
+      return marked;
     });
+
+    let reviewNote =
+      "Outcome inconclusive; held for review with same Idempotency-Key";
 
     // Only attempt reconciliation when an explicit verifier callback is provided
     // (never assume GET shipment proves a specific write without real evidence).
@@ -500,6 +598,9 @@ export class TmsOperationExecutor {
               data: {
                 status: "SUCCEEDED",
                 verifiedAt: checkTime,
+                lockedBy: null,
+                lockedAt: null,
+                leaseExpiresAt: null,
                 responseBodyEnc: serializeEnvelope(
                   encryptSecret(
                     JSON.stringify(shipmentResponse),
@@ -539,26 +640,51 @@ export class TmsOperationExecutor {
         }
 
         if (verdict === "PROVEN_NOT_APPLIED") {
-          op = await this.prisma.tmsOperation.update({
-            where: { id: op.id },
-            data: {
-              status: "PENDING",
-              nextRetryAt: checkTime,
-              history: appendHistory(op.history, {
-                ts: checkTime.toISOString(),
-                from: "UNKNOWN",
-                to: "PENDING",
-                attempt: op.attemptCount,
-                note: "Verified not applied; queued retry with same Idempotency-Key",
-              }),
-            },
-          });
+          if (op.attemptCount >= op.maxAttempts) {
+            reviewNote =
+              "Verified not applied, but max attempts reached; held for review";
+          } else {
+            op = await this.prisma.$transaction(async (tx) => {
+              const queued = await tx.tmsOperation.update({
+                where: { id: op.id },
+                data: {
+                  status: "PENDING",
+                  nextRetryAt: checkTime,
+                  lockedBy: null,
+                  lockedAt: null,
+                  leaseExpiresAt: null,
+                  history: appendHistory(op.history, {
+                    ts: checkTime.toISOString(),
+                    from: "UNKNOWN",
+                    to: "PENDING",
+                    attempt: op.attemptCount,
+                    note: "Verified not applied; queued retry with same Idempotency-Key",
+                  }),
+                },
+              });
 
-          return {
-            operation: op,
-            verifiedSucceeded: false,
-            wasDuplicateOrAlreadyHandled: false,
-          };
+              await tx.shipmentTimelineEvent.create({
+                data: {
+                  shipmentId,
+                  eventType: `TMS_OP_PENDING_${op.operationType}`,
+                  source: "worker",
+                  detailsMasked: {
+                    operationId: queued.id,
+                    idempotencyKey: queued.idempotencyKey,
+                    reason: "reconciled_not_applied",
+                  },
+                },
+              });
+
+              return queued;
+            });
+
+            return {
+              operation: op,
+              verifiedSucceeded: false,
+              wasDuplicateOrAlreadyHandled: false,
+            };
+          }
         }
       } catch (reconcileErr) {
         logger.warn("tms.operation.reconcile_failed", {
@@ -569,19 +695,22 @@ export class TmsOperationExecutor {
       }
     }
 
-    // Cannot safely prove whether the write applied -> NEEDS_REVIEW (do NOT claim success)
+    // Cannot safely prove whether the write applied (or retries exhausted) -> NEEDS_REVIEW
     const reviewTime = new Date();
     op = await this.prisma.$transaction(async (tx) => {
       const flagged = await tx.tmsOperation.update({
         where: { id: op.id },
         data: {
           status: "NEEDS_REVIEW",
+          lockedBy: null,
+          lockedAt: null,
+          leaseExpiresAt: null,
           history: appendHistory(op.history, {
             ts: reviewTime.toISOString(),
             from: "UNKNOWN",
             to: "NEEDS_REVIEW",
             attempt: op.attemptCount,
-            note: "Outcome inconclusive; held for review with same Idempotency-Key",
+            note: reviewNote,
           }),
         },
       });

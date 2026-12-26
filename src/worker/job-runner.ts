@@ -1,8 +1,9 @@
-import type {
-  PrismaClient,
-  ScheduledJob,
-  ScheduledJobType,
-  TmsOperation,
+import {
+  Prisma,
+  type PrismaClient,
+  type ScheduledJob,
+  type ScheduledJobType,
+  type TmsOperation,
 } from "@prisma/client";
 import { ReminderService } from "@/modules/conversation/reminders";
 import { NdrPoller } from "@/modules/ingestion/ndr-poller";
@@ -62,9 +63,33 @@ export function buildLiveShipmentReconciler(
         : "INCONCLUSIVE";
     }
     if (operation.operationType === "ADDRESS_UPDATE") {
-      return addr && addr.pincode === rawPayload.pincode
-        ? "PROVEN_SUCCEEDED"
-        : "INCONCLUSIVE";
+      if (!addr) {
+        return "INCONCLUSIVE";
+      }
+      const normalize = (val: unknown): string =>
+        String(val ?? "").trim().toLowerCase();
+      const checks: Array<[key: string, expected: unknown]> = [
+        ["pincode", rawPayload.pincode],
+      ];
+      for (const key of ["line1", "city", "landmark"] as const) {
+        if (
+          rawPayload[key] !== undefined &&
+          rawPayload[key] !== null &&
+          String(rawPayload[key]).trim() !== ""
+        ) {
+          checks.push([key, rawPayload[key]]);
+        }
+      }
+      for (const [key, expected] of checks) {
+        const actualRaw = addr[key];
+        if (actualRaw === undefined || actualRaw === null) {
+          return "INCONCLUSIVE";
+        }
+        if (normalize(actualRaw) !== normalize(expected)) {
+          return "PROVEN_NOT_APPLIED";
+        }
+      }
+      return "PROVEN_SUCCEEDED";
     }
     if (operation.operationType === "RTO") {
       return status.includes("RTO") ? "PROVEN_SUCCEEDED" : "INCONCLUSIVE";
@@ -131,8 +156,15 @@ export class DurableJobRunner {
   async leaseNextJob(
     allowedTypes?: ScheduledJobType[],
   ): Promise<ScheduledJob | null> {
+    if (allowedTypes && allowedTypes.length === 0) {
+      return null;
+    }
     const current = this.now();
     const leaseExpiresAt = new Date(current.getTime() + this.leaseDurationMs);
+    const allowedClause =
+      allowedTypes && allowedTypes.length > 0
+        ? Prisma.sql`AND "jobType"::text = ANY(${allowedTypes}::text[])`
+        : Prisma.empty;
 
     return this.prisma.$transaction(async (tx) => {
       const rows = await tx.$queryRaw<Array<{ id: string }>>`
@@ -142,6 +174,7 @@ export class DurableJobRunner {
             ("status" = 'PENDING' AND "runAt" <= (${current}::timestamptz AT TIME ZONE 'UTC'))
             OR ("status" = 'LEASED' AND "leaseExpiresAt" < (${current}::timestamptz AT TIME ZONE 'UTC'))
           )
+          ${allowedClause}
         ORDER BY "runAt" ASC
         LIMIT 1
         FOR UPDATE SKIP LOCKED
@@ -152,9 +185,6 @@ export class DurableJobRunner {
 
       const job = await tx.scheduledJob.findUnique({ where: { id: row.id } });
       if (!job) return null;
-      if (allowedTypes && !allowedTypes.includes(job.jobType)) {
-        return null;
-      }
 
       return tx.scheduledJob.update({
         where: { id: job.id },
@@ -323,12 +353,21 @@ export class DurableJobRunner {
       });
       const apiKey = await this.resolveConversationApiKey(op.conversationId);
       const client = this.buildTmsClient(apiKey);
-      await this.executor.execute(
+      const res = await this.executor.execute(
         op.id,
         client,
         ndr.shipmentId,
         ndr.shipment.awb,
       );
+      if (
+        !res.verifiedSucceeded &&
+        (res.operation.status === "PENDING" ||
+          res.operation.status === "UNKNOWN")
+      ) {
+        throw new Error(
+          `TmsOperation ${op.id} not yet completed (status=${res.operation.status})`,
+        );
+      }
       return;
     }
 

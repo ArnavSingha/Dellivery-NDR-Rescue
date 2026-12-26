@@ -3,6 +3,18 @@ import {
   redactPiiForLlm,
 } from "@/modules/security/pii-redactor";
 
+export type ReplyStage =
+  | "greeting"
+  | "ask_details"
+  | "confirm"
+  | "verified_success"
+  | "invalid_input"
+  | "no_promise"
+  | "redirect"
+  | "close_politely"
+  | "clarify"
+  | "pending_review";
+
 export interface LlmInterpretationRequest {
   maskedCustomerText: string;
   reasonCode: string;
@@ -11,18 +23,54 @@ export interface LlmInterpretationRequest {
 
 export interface LlmInterpretationResult {
   intentHint?: string;
+  detectedLanguage?: "en" | "hi" | "hinglish" | "ta";
+  suggestedClarification?: string;
+  confidence?: number;
+  tokensIn: number;
+  tokensOut: number;
+  estimatedCostInr: number;
+}
+
+export interface LlmReplyHistoryTurn {
+  role: "customer" | "agent";
+  maskedText: string;
+}
+
+export interface LlmReplyDraftRequest {
+  stage: ReplyStage;
+  language: "en" | "hi" | "hinglish" | "ta";
+  brandName: string;
+  brandTone: string;
+  reasonCode: string;
+  recentTurns: LlmReplyHistoryTurn[];
+  playbookSnippets?: string[];
+  verifiedFacts: {
+    dateIst?: string;
+    slot?: string;
+    pincode?: string;
+    codAmount?: number;
+    itemName?: string;
+    tmsVerified: boolean;
+    action?: string;
+  };
+  fallbackText: string;
+}
+
+export interface LlmReplyDraftResult {
+  text?: string;
   tokensIn: number;
   tokensOut: number;
   estimatedCostInr: number;
 }
 
 /**
- * Abstraction for optional LLM natural-language interpretation.
+ * Abstraction for optional LLM natural-language interpretation and reply phrasing.
  * Deterministic authorization, consent, STOP/abuse, and policy rules
  * are ALWAYS enforced in code — never delegated to an LLM.
  */
 export interface LlmProvider {
   interpret(request: LlmInterpretationRequest): Promise<LlmInterpretationResult>;
+  composeReply?(request: LlmReplyDraftRequest): Promise<LlmReplyDraftResult>;
 }
 
 /**
@@ -40,7 +88,7 @@ export class NullLlmProvider implements LlmProvider {
 }
 
 /**
- * Mandatory PII-safe wrapper around any LlmProvider.
+ * Mandatory PII-safe wrapper around any LlmProvider interpretation call.
  * Fails closed: if redaction throws PiiRedactionError, the LLM is NEVER called.
  */
 export async function callLlmSafely(
@@ -55,4 +103,113 @@ export async function callLlmSafely(
     reasonCode: meta.reasonCode,
     language: meta.language,
   });
+}
+
+const POSITIVE_PROMISE_RE =
+  /\b(we(?:'ll| will| can) (?:give|offer|provide|send|issue|apply) (?:you |your )?(?:a )?(?:refund|discount|coupon|cashback|compensation|free delivery)|discount (?:is )?(?:applied|approved)|refund (?:is )?(?:approved|initiated|processed)|free delivery (?:is )?(?:approved|included|applied)|waiv(?:e|ed) (?:the )?(?:fee|charge))/i;
+
+const FALSE_SUCCESS_RE =
+  /(has been (?:rescheduled|updated|switched|marked|cancelled|returned)|confirmed!|reschedule ho gaya|update ho gaya|switch ho gaya|confirm ho gaya|bhej denge|kar diya hai|हो गया|செய்யப்பட்டது)/i;
+
+const CONFIRMATION_CUE_RE =
+  /(\?|confirm|haan|han\b|yes\b|हाँ|ஆம்|உறுதி)/i;
+
+/**
+ * Deterministic post-LLM safety guardrail for drafted WhatsApp replies.
+ * Returns the trimmed reply if safe, otherwise `null` (caller uses template fallback).
+ */
+export function validateComposedReply(
+  draft: string | undefined,
+  request: LlmReplyDraftRequest,
+): string | null {
+  if (!draft) return null;
+  const text = draft.trim();
+  if (text.length < 8 || text.length > 360) return null;
+
+  // Never allow hallucinated refunds/discounts/free delivery promises.
+  if (POSITIVE_PROMISE_RE.test(text)) return null;
+
+  // Never allow false success or fait-accompli claims when the TMS write is NOT verified.
+  if (!request.verifiedFacts.tmsVerified && FALSE_SUCCESS_RE.test(text)) {
+    return null;
+  }
+
+  // Confirmation stage MUST actually ask the customer to confirm.
+  if (request.stage === "confirm" && !CONFIRMATION_CUE_RE.test(text)) {
+    return null;
+  }
+
+  // Must preserve critical verified identifiers when provided.
+  if (
+    (request.stage === "confirm" || request.stage === "verified_success") &&
+    request.verifiedFacts.pincode &&
+    !text.includes(request.verifiedFacts.pincode)
+  ) {
+    return null;
+  }
+  if (
+    (request.stage === "confirm" || request.stage === "verified_success") &&
+    request.verifiedFacts.dateIst &&
+    !text.includes(request.verifiedFacts.dateIst)
+  ) {
+    return null;
+  }
+
+  return text;
+}
+
+/**
+ * Composes a natural WhatsApp reply via the configured LLM provider using only
+ * PII-masked recent turns, targeted playbook snippets, and code-verified facts.
+ * Always falls back cleanly to `fallbackText` if no composer is configured,
+ * on error, or on guardrail rejection.
+ */
+export async function composeReplySafely(
+  provider: LlmProvider,
+  request: LlmReplyDraftRequest,
+): Promise<{
+  text: string;
+  usedLlm: boolean;
+  tokensIn: number;
+  tokensOut: number;
+  estimatedCostInr: number;
+}> {
+  if (!provider.composeReply) {
+    return {
+      text: request.fallbackText,
+      usedLlm: false,
+      tokensIn: 0,
+      tokensOut: 0,
+      estimatedCostInr: 0,
+    };
+  }
+
+  try {
+    const res = await provider.composeReply(request);
+    const safeText = validateComposedReply(res.text, request);
+    if (!safeText) {
+      return {
+        text: request.fallbackText,
+        usedLlm: false,
+        tokensIn: res.tokensIn,
+        tokensOut: res.tokensOut,
+        estimatedCostInr: res.estimatedCostInr,
+      };
+    }
+    return {
+      text: safeText,
+      usedLlm: true,
+      tokensIn: res.tokensIn,
+      tokensOut: res.tokensOut,
+      estimatedCostInr: res.estimatedCostInr,
+    };
+  } catch {
+    return {
+      text: request.fallbackText,
+      usedLlm: false,
+      tokensIn: 0,
+      tokensOut: 0,
+      estimatedCostInr: 0,
+    };
+  }
 }

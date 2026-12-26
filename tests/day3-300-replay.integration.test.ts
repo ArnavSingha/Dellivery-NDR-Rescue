@@ -102,6 +102,8 @@ describe("Day 3: Full 300-Conversation End-to-End Replay Harness (DB + Executor 
     const byReason: Record<string, { total: number; pass: number }> = {};
 
     let totalPass = 0;
+    let totalCostInr = 0;
+    let rescuedCount = 0;
     let falsePositiveOptOuts = 0;
     let invalidPincodeRejected = 0;
     let invalidPincodeTotal = 0;
@@ -202,6 +204,11 @@ describe("Day 3: Full 300-Conversation End-to-End Replay Harness (DB + Executor 
       const finalState = await prisma.conversationState.findUniqueOrThrow({
         where: { conversationId: start.conversation_id },
       });
+      const convCost = await prisma.conversation.findUniqueOrThrow({
+        where: { id: start.conversation_id },
+        select: { totalCostInr: true },
+      });
+      totalCostInr += convCost.totalCostInr;
 
       let passed = false;
       const action = row.gold.action;
@@ -268,7 +275,16 @@ describe("Day 3: Full 300-Conversation End-to-End Replay Harness (DB + Executor 
         falseSuccessMessages += 1;
       }
 
-      if (passed) totalPass += 1;
+      if (passed) {
+        totalPass += 1;
+        if (
+          action === "reattempt" ||
+          action === "address_update" ||
+          action === "prepaid"
+        ) {
+          rescuedCount += 1;
+        }
+      }
       byLang[row.language] ??= { total: 0, pass: 0 };
       byLang[row.language]!.total += 1;
       if (passed) byLang[row.language]!.pass += 1;
@@ -278,6 +294,9 @@ describe("Day 3: Full 300-Conversation End-to-End Replay Harness (DB + Executor 
       if (passed) byReason[row.reason_code]!.pass += 1;
     }
 
+    const costPerRescuedInr =
+      rescuedCount > 0 ? Number((totalCostInr / rescuedCount).toFixed(2)) : null;
+
     console.log(
       JSON.stringify(
         {
@@ -285,6 +304,10 @@ describe("Day 3: Full 300-Conversation End-to-End Replay Harness (DB + Executor 
           total: rows.length,
           passed: totalPass,
           accuracy: `${((totalPass / rows.length) * 100).toFixed(2)}%`,
+          rescuedCount,
+          totalCostInr: Number(totalCostInr.toFixed(2)),
+          costPerRescuedInr:
+            costPerRescuedInr !== null ? `₹${costPerRescuedInr.toFixed(2)}` : null,
           byLang,
           byReason,
           falsePositiveOptOuts,

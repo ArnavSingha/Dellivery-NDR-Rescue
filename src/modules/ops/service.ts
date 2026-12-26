@@ -5,7 +5,6 @@ import type {
   Prisma,
   PrismaClient,
 } from "@prisma/client";
-import { ReminderService } from "@/modules/conversation/reminders";
 import { isTerminalState } from "@/modules/conversation/state-machine";
 import { logger } from "@/modules/security/logger";
 import type { OpsPrincipal } from "./auth";
@@ -55,11 +54,10 @@ function median(values: number[]): number | null {
 
 export class OpsService {
   private readonly prisma: PrismaClient;
-  private readonly reminders: ReminderService;
 
   constructor(prisma: PrismaClient, encryptionKey: string) {
     this.prisma = prisma;
-    this.reminders = new ReminderService(prisma, { encryptionKey });
+    void encryptionKey;
   }
 
   private enforceBrandScope(
@@ -103,7 +101,10 @@ export class OpsService {
           ...convBrandFilter,
           messages: { some: { direction: "OUTBOUND" } },
         },
-        select: { ndrEvent: { select: { shipmentId: true } } },
+        select: {
+          totalCostInr: true,
+          ndrEvent: { select: { shipmentId: true } },
+        },
       }),
       this.prisma.rescueOutcome.findMany({
         where: { conversation: convBrandFilter },
@@ -112,6 +113,9 @@ export class OpsService {
           tmsSynced: true,
           timeToResolveSec: true,
           costInr: true,
+          conversation: {
+            select: { ndrEvent: { select: { shipmentId: true } } },
+          },
         },
       }),
       this.prisma.humanHandoff.count({
@@ -150,9 +154,13 @@ export class OpsService {
       "ADDRESS_UPDATED",
       "PREPAID_SWITCHED",
     ]);
-    const rescueActionsCompleted = outcomes.filter(
+    const verifiedRescues = outcomes.filter(
       (o) => o.tmsSynced && rescueOutcomeSet.has(o.outcomeType),
-    ).length;
+    );
+    const rescuedShipmentIds = new Set(
+      verifiedRescues.map((o) => o.conversation.ndrEvent.shipmentId),
+    );
+    const rescueActionsCompleted = rescuedShipmentIds.size;
     const rtoConfirmed = outcomes.filter(
       (o) => o.outcomeType === "RTO_CONFIRMED",
     ).length;
@@ -160,7 +168,7 @@ export class OpsService {
       (o) => o.outcomeType === "OPTED_OUT",
     ).length;
 
-    const resolveMins = outcomes
+    const resolveMins = verifiedRescues
       .map((o) => o.timeToResolveSec)
       .filter((s): s is number => typeof s === "number")
       .map((s) => Number((s / 60).toFixed(2)));
@@ -168,9 +176,10 @@ export class OpsService {
     const totalMeasuredCostInr = Number(
       (rescuedCosts._sum.totalCostInr ?? 0).toFixed(2),
     );
-    const rescueCostSum = outcomes
-      .filter((o) => o.tmsSynced && rescueOutcomeSet.has(o.outcomeType))
-      .reduce((acc, o) => acc + o.costInr, 0);
+    const contactedCostSum = contactedRows.reduce(
+      (acc, r) => acc + r.totalCostInr,
+      0,
+    );
 
     return {
       totalNdrs,
@@ -182,13 +191,20 @@ export class OpsService {
       rescueActionRatePct:
         contactedShipments === 0
           ? 0
-          : Number(((rescueActionsCompleted / contactedShipments) * 100).toFixed(1)),
+          : Math.min(
+              100,
+              Number(
+                ((rescueActionsCompleted / contactedShipments) * 100).toFixed(
+                  1,
+                ),
+              ),
+            ),
       medianTimeToResolveMin: median(resolveMins),
       totalMeasuredCostInr,
       estimatedCostPerRescueInr:
         rescueActionsCompleted === 0
           ? null
-          : Number((rescueCostSum / rescueActionsCompleted).toFixed(2)),
+          : Number((contactedCostSum / rescueActionsCompleted).toFixed(2)),
       targetCostPerRescueInr: 10.0,
       byReason: reasonGroups.map((g) => ({
         reasonCode: g.reasonCode,
@@ -204,11 +220,11 @@ export class OpsService {
       })),
       definitions: {
         rescueActionRatePct:
-          "(rescueActionsCompleted / contactedShipments) * 100",
+          "min(100, (unique rescued shipments with synced outcome / unique contactedShipments) * 100)",
         rescueActionsCompleted:
-          "Count of synced REATTEMPT_SCHEDULED, ADDRESS_UPDATED, or PREPAID_SWITCHED outcomes (does NOT claim physical delivery)",
+          "Count of unique shipments with a synced REATTEMPT_SCHEDULED, ADDRESS_UPDATED, or PREPAID_SWITCHED outcome (does NOT claim physical delivery)",
         estimatedCostPerRescueInr:
-          "Measured messaging + LLM cost summed across rescued conversations / rescueActionsCompleted",
+          "All-in measured messaging + LLM cost across all contacted conversations / rescueActionsCompleted (null if 0 rescued)",
       },
     };
   }
@@ -459,19 +475,47 @@ export class OpsService {
     if (!conv) throw new Error("NOT_FOUND: Conversation not found");
     this.enforceBrandScope(principal, conv.ndrEvent.shipment.brand.slug);
 
-    await this.reminders.cancelPendingReminders(conversationId);
+    if (conv.humanTakeoverActive) {
+      return {
+        conversationId,
+        humanTakeoverActive: true,
+        takenOverBy: conv.takenOverBy ?? principal.operator,
+      };
+    }
+
     const now = new Date();
 
-    await this.prisma.$transaction([
-      this.prisma.conversation.update({
-        where: { id: conversationId },
+    const result = await this.prisma.$transaction(async (tx) => {
+      const locked = await tx.conversation.updateMany({
+        where: { id: conversationId, humanTakeoverActive: false },
         data: {
           humanTakeoverActive: true,
           takenOverBy: principal.operator,
           takenOverAt: now,
         },
-      }),
-      this.prisma.humanHandoff.create({
+      });
+
+      if (locked.count === 0) {
+        const current = await tx.conversation.findUnique({
+          where: { id: conversationId },
+          select: { takenOverBy: true },
+        });
+        return {
+          alreadyActive: true,
+          takenOverBy: current?.takenOverBy ?? principal.operator,
+        };
+      }
+
+      await tx.scheduledJob.updateMany({
+        where: {
+          conversationId,
+          jobType: { in: ["SEND_NO_REPLY_REMINDER", "ESCALATE_NO_REPLY"] },
+          status: "PENDING",
+        },
+        data: { status: "CANCELLED" },
+      });
+
+      await tx.humanHandoff.create({
         data: {
           conversationId,
           reason: "MANUAL_OPS_TAKEOVER",
@@ -480,8 +524,9 @@ export class OpsService {
           assignedTo: principal.operator,
           notes: `Taken over by ${principal.operator}`,
         },
-      }),
-      this.prisma.shipmentTimelineEvent.create({
+      });
+
+      await tx.shipmentTimelineEvent.create({
         data: {
           shipmentId: conv.ndrEvent.shipmentId,
           eventType: "HUMAN_TAKEOVER_LOCKED",
@@ -489,14 +534,22 @@ export class OpsService {
           occurredAt: now,
           detailsMasked: { operator: principal.operator, conversationId },
         },
-      }),
-    ]);
+      });
 
-    logger.info("ops.takeover.locked", {
-      conversationId,
-      operator: principal.operator,
+      return { alreadyActive: false, takenOverBy: principal.operator };
     });
-    return { conversationId, humanTakeoverActive: true, takenOverBy: principal.operator };
+
+    if (!result.alreadyActive) {
+      logger.info("ops.takeover.locked", {
+        conversationId,
+        operator: principal.operator,
+      });
+    }
+    return {
+      conversationId,
+      humanTakeoverActive: true,
+      takenOverBy: result.takenOverBy,
+    };
   }
 
   async releaseToAi(principal: OpsPrincipal, conversationId: string) {
@@ -605,6 +658,11 @@ export class OpsService {
 
     if (op.status === "SUCCEEDED") {
       throw new Error("CONFLICT: Operation already succeeded; retry refused");
+    }
+    if (op.status === "IN_FLIGHT" || op.status === "UNKNOWN") {
+      throw new Error(
+        `CONFLICT: Operation is currently ${op.status}; run Reconcile first before retrying`,
+      );
     }
 
     const dedupeKey = `retry-op:${op.id}:${op.attemptCount}`;
