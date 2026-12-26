@@ -600,6 +600,7 @@ export class ConversationOrchestrator {
     const replyAndReturn = async (
       text: string,
       status: ConversationStatus,
+      stageOverride?: ReplyStage,
     ): Promise<ConversationTurnResponse> => {
       let finalText = text;
       let replyTokensIn = 0;
@@ -636,17 +637,19 @@ export class ConversationOrchestrator {
         });
         const tmsVerified =
           status === "RESOLVED" || status === "RTO_CONFIRMED";
-        const stage: ReplyStage = tmsVerified
-          ? "verified_success"
-          : status === "AWAITING_CONFIRMATION"
-            ? "confirm"
-            : effectiveIntent === "NO_PROMISE"
-              ? "no_promise"
-              : effectiveIntent === "OFF_TOPIC_REDIRECT"
-                ? "redirect"
-                : status === "CLOSED"
-                  ? "close_politely"
-                  : "ask_details";
+        const stage: ReplyStage = stageOverride
+          ? stageOverride
+          : tmsVerified
+            ? "verified_success"
+            : status === "AWAITING_CONFIRMATION"
+              ? "confirm"
+              : effectiveIntent === "NO_PROMISE"
+                ? "no_promise"
+                : effectiveIntent === "OFF_TOPIC_REDIRECT"
+                  ? "redirect"
+                  : status === "CLOSED"
+                    ? "close_politely"
+                    : "ask_details";
 
         const brandTone = resolveBrandTone(shipment.brand.name);
         const snippets = await this.playbookRetriever.retrieve({
@@ -1107,6 +1110,7 @@ export class ConversationOrchestrator {
     replyAndReturn: (
       text: string,
       status: ConversationStatus,
+      stageOverride?: ReplyStage,
     ) => Promise<ConversationTurnResponse>;
   }): Promise<ConversationTurnResponse> {
     const {
@@ -1230,6 +1234,7 @@ export class ConversationOrchestrator {
         return replyAndReturn(
           STATIC_TEMPLATES.invalidPincode[activeLang],
           "COLLECTING_DETAILS",
+          "invalid_input",
         );
       }
 
@@ -1265,6 +1270,7 @@ export class ConversationOrchestrator {
         return replyAndReturn(
           STATIC_TEMPLATES.invalidPincode[activeLang],
           "COLLECTING_DETAILS",
+          "invalid_input",
         );
       }
 
@@ -1312,6 +1318,7 @@ export class ConversationOrchestrator {
         return replyAndReturn(
           STATIC_TEMPLATES.invalidPincode[activeLang],
           "COLLECTING_DETAILS",
+          "invalid_input",
         );
       }
 
@@ -1369,8 +1376,15 @@ export class ConversationOrchestrator {
       currentNow,
       brandPolicy.maxReattemptDaysAhead,
     );
-    const targetDate = extractTargetDateIst(text, currentNow);
-    const targetSlot: DeliverySlot | null = extractDeliverySlot(text);
+    const savedState = await this.prisma.conversationState.findUnique({
+      where: { conversationId },
+      select: { proposedDateIst: true, proposedSlot: true },
+    });
+    const extractedDate = extractTargetDateIst(text, currentNow);
+    const extractedSlot: DeliverySlot | null = extractDeliverySlot(text);
+    const targetDate = extractedDate ?? savedState?.proposedDateIst ?? null;
+    const targetSlot: DeliverySlot | null =
+      extractedSlot ?? savedState?.proposedSlot ?? null;
 
     if (!targetDate || !targetSlot) {
       await this.transitionState(conversationId, status, "COLLECTING_DETAILS", {
@@ -1378,10 +1392,15 @@ export class ConversationOrchestrator {
         ...(targetDate ? { proposedDateIst: targetDate } : {}),
         ...(targetSlot ? { proposedSlot: targetSlot } : {}),
       });
-      return replyAndReturn(
-        STATIC_TEMPLATES.askReattemptDetails(suggestedDates)[activeLang],
-        "COLLECTING_DETAILS",
-      );
+      const promptText =
+        targetDate && !targetSlot
+          ? STATIC_TEMPLATES.askOnlySlot(targetDate)[activeLang]
+          : !targetDate && targetSlot
+            ? STATIC_TEMPLATES.askOnlyDate(targetSlot, suggestedDates)[
+                activeLang
+              ]
+            : STATIC_TEMPLATES.askReattemptDetails(suggestedDates)[activeLang];
+      return replyAndReturn(promptText, "COLLECTING_DETAILS", "ask_details");
     }
 
     await this.transitionState(conversationId, status, "VALIDATING_DETAILS", commonStatePatch);
@@ -1393,15 +1412,17 @@ export class ConversationOrchestrator {
     );
 
     if (!dateValidation.valid) {
+      // Preserve a valid slot (e.g. "morning") even when the requested date was invalid (e.g. Sunday).
       await this.transitionState(conversationId, "VALIDATING_DETAILS", "COLLECTING_DETAILS", {
         proposedDateIst: null,
-        proposedSlot: null,
+        proposedSlot: targetSlot,
       });
       return replyAndReturn(
         STATIC_TEMPLATES.invalidDate(dateValidation.message, suggestedDates)[
           activeLang
         ],
         "COLLECTING_DETAILS",
+        "invalid_input",
       );
     }
 

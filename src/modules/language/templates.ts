@@ -241,4 +241,22 @@ export const STATIC_TEMPLATES = {
       ta: `எந்த தேதி வசதியாக இருக்கும்—${opts}—மற்றும் காலை, மதியம் அல்லது மாலை?`,
     };
   },
+  askOnlySlot: (dateIst: string): Record<LanguageCode, string> => ({
+    en: `Got it—${dateIst}! Which slot works best: morning, afternoon, or evening?`,
+    hi: `ठीक है—${dateIst}! कौन-सा समय ठीक रहेगा: सुबह, दोपहर या शाम?`,
+    hinglish: `Theek hai—${dateIst}! Kaun sa slot sahi rahega: subah, dopahar, ya shaam?`,
+    ta: `சரி—${dateIst}! எந்த நேரம் வசதியாக இருக்கும்: காலை, மதியம் அல்லது மாலை?`,
+  }),
+  askOnlyDate: (
+    slot: DeliverySlot,
+    suggestedDates: string[],
+  ): Record<LanguageCode, string> => {
+    const opts = suggestedDates.join(", ");
+    return {
+      en: `Got it—${formatSlotLabel("en", slot)} slot! Which date works best: ${opts}?`,
+      hi: `ठीक है—${formatSlotLabel("hi", slot)} समय! कौन-सी तारीख ठीक रहेगी: ${opts}?`,
+      hinglish: `Theek hai—${formatSlotLabel("hinglish", slot)} slot! Kaun si date sahi rahegi: ${opts}?`,
+      ta: `சரி—${formatSlotLabel("ta", slot)} நேரம்! எந்த தேதி வசதியாக இருக்கும்: ${opts}?`,
+    };
+  },
 } as const;

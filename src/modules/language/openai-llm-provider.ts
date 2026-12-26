@@ -73,7 +73,9 @@ const REPLY_COMPOSER_SYSTEM_PROMPT = [
   "5. NEVER promise refunds, discounts, coupons, or free delivery.",
   "6. NEVER claim an action is done/confirmed/updated unless verifiedFacts.tmsVerified is true.",
   "7. When stage is 'confirm', NEVER say 'bhej denge', 'schedule kar denge', or 'will be delivered' as already decided — ALWAYS end with a short confirmation question strictly in the requested language (never mix Hindi/Hinglish into Tamil or English).",
-  "8. Do not output quotes, markdown, JSON, or explanations — return ONLY the WhatsApp message text.",
+  "8. When stage is 'invalid_input', NEVER say the rejected date/slot/pincode 'works' or 'sounds good' — politely state why it cannot be booked and ask for a valid option from baselineContent.",
+  "9. When stage is 'ask_details', ONLY ask for the missing field in baselineContent — NEVER pretend to confirm a booking or claim delivery is scheduled/will arrive.",
+  "10. Do not output quotes, markdown, JSON, or explanations — return ONLY the WhatsApp message text.",
 ].join(" ");
 
 function stripWrappingQuotes(raw: string | undefined): string | undefined {

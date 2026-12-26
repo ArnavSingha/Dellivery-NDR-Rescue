@@ -120,6 +120,39 @@ describe("validateComposedReply safety guardrail", () => {
       }),
     ).toBeNull();
   });
+
+  it("rejects 'will arrive' / 'all set' hallucinations when tmsVerified is false", () => {
+    expect(
+      validateComposedReply(
+        "Great! Your Orthopedic Pillow will arrive on 2026-12-29 morning. COD is ₹999.",
+        {
+          ...baseRequest,
+          stage: "ask_details",
+          verifiedFacts: { tmsVerified: false },
+        },
+      ),
+    ).toBeNull();
+    expect(
+      validateComposedReply("All set for 2026-12-29 morning!", {
+        ...baseRequest,
+        stage: "ask_details",
+        verifiedFacts: { tmsVerified: false },
+      }),
+    ).toBeNull();
+  });
+
+  it("rejects fake confirmation questions while still in ask_details stage", () => {
+    expect(
+      validateComposedReply(
+        "Sure! Your Orthopedic Pillow will be delivered on 2026-12-29 morning. Is this okay?",
+        {
+          ...baseRequest,
+          stage: "ask_details",
+          verifiedFacts: { tmsVerified: false },
+        },
+      ),
+    ).toBeNull();
+  });
 });
 
 describe("OpenAiCompatibleLlmProvider.composeReply", () => {

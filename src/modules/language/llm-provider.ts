@@ -109,7 +109,10 @@ const POSITIVE_PROMISE_RE =
   /\b(we(?:'ll| will| can) (?:give|offer|provide|send|issue|apply) (?:you |your )?(?:a )?(?:refund|discount|coupon|cashback|compensation|free delivery)|discount (?:is )?(?:applied|approved)|refund (?:is )?(?:approved|initiated|processed)|free delivery (?:is )?(?:approved|included|applied)|waiv(?:e|ed) (?:the )?(?:fee|charge))/i;
 
 const FALSE_SUCCESS_RE =
-  /(has been (?:rescheduled|updated|switched|marked|cancelled|returned)|confirmed!|reschedule ho gaya|update ho gaya|switch ho gaya|confirm ho gaya|bhej denge|kar diya hai|हो गया|செய்யப்பட்டது)/i;
+  /(has been (?:rescheduled|updated|switched|marked|cancelled|returned)|will (?:arrive|be delivered|be rescheduled|be updated)|is (?:now )?(?:scheduled|booked|confirmed|updated|rescheduled)|all set|confirmed!|reschedule ho gaya|update ho gaya|switch ho gaya|confirm ho gaya|bhej denge|kar diya hai|हो गया|செய்யப்பட்டது)/i;
+
+const FAKE_CONFIRM_ON_ASK_RE =
+  /(is this okay\??|reply\s+["']?yes|confirm karne ke liye|haan bol|ஆம் என அனுப்பவும்)/i;
 
 const CONFIRMATION_CUE_RE =
   /(\?|confirm|haan|han\b|yes\b|हाँ|ஆம்|உறுதி)/i;
@@ -136,6 +139,11 @@ export function validateComposedReply(
 
   // Confirmation stage MUST actually ask the customer to confirm.
   if (request.stage === "confirm" && !CONFIRMATION_CUE_RE.test(text)) {
+    return null;
+  }
+
+  // Ask-details stage must NOT impersonate a confirmation prompt.
+  if (request.stage === "ask_details" && FAKE_CONFIRM_ON_ASK_RE.test(text)) {
     return null;
   }
 
