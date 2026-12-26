@@ -659,7 +659,9 @@ export class ConversationOrchestrator {
           stage,
         });
         const fallbackCandidate =
-          effectiveIntent === "AMBIGUOUS" && llmSuggestedClarification
+          effectiveIntent === "AMBIGUOUS" &&
+          stage === "ask_details" &&
+          llmSuggestedClarification
             ? llmSuggestedClarification
             : text;
 
